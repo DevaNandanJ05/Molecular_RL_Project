@@ -1,0 +1,36 @@
+# Python and environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Git repository
+.git/
+.git/**
+.gitignore
+.gitattributes
+
+# IDE and agents
+.idea/
+.vscode/
+.gemini/
+
+# Windows binaries and scripts
+bin/*.exe
+*.bat
+
+# Large docs, reports, and archive files
+docs/
+report/
+report.zip
+*.pdf
+linux_hpc_env/
+artifacts/
+scratch/
+data/temp/
+logs/
+
+# Checkpoints: ONLY include the SFT base model, ignore all training checkpoints
+checkpoints/*
+!checkpoints/molgpt_drd2_sft

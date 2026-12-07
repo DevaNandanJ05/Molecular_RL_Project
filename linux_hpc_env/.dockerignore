@@ -1,0 +1,11 @@
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.git
+.gitignore
+*.pt
+!checkpoints/molgpt_drd2_sft/best_model/*
+logs/
+data/temp/
+*.log

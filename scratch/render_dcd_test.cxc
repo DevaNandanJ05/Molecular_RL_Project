@@ -1,0 +1,24 @@
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/dry_complex.pdb"
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/trajectory_dry_aligned.dcd"
+set bgColor white
+lighting soft
+graphics silhouettes true width 1 color #333333
+hide atoms
+show protein ribbon
+color protein #90CAF9
+transparency protein 30 ribbon
+show :UNL atoms
+style :UNL stick
+color :UNL byhetero
+color :UNL & C #FF6F00
+size :UNL stickRadius 0.3
+show :114 atoms
+style :114 stick
+color :114 byhetero
+color :114 & C #D32F2F
+size :114 stickRadius 0.25
+label :114 text "Asp114 (Ionic Lock)" height 1.2 color #B71C1C offset 0,1.2,0
+view :UNL | :114
+zoom 1.15
+save "c:/Users/devan/OneDrive/Desktop/final project/scratch/single_frame_check.png"
+exit

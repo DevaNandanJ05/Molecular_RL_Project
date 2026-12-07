@@ -1,0 +1,21 @@
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/simulation_10ns_movie_200frames.pdb"
+set bgColor white
+lighting soft
+graphics silhouettes true width 1.5 color black
+hide atoms
+show protein ribbon
+color protein #2B547E
+show :UNL atoms
+style :UNL stick
+color :UNL byhetero
+show :114 atoms
+style :114 stick
+color :114 byhetero
+label :114 text "Asp114 (Salt Bridge)" height 1.2 color black offset 0,1,0
+view :UNL | :114
+zoom 1.3
+movie record size 1280,720
+coordset #1 1,200
+wait 200
+movie encode "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/molecule_1_10ns_trajectory.mp4"
+exit

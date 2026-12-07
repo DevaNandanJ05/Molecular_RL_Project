@@ -1,0 +1,7 @@
+Parameter,Value,Unit,Description
+Total_Frames_Sampled,1000,Frames,Exhaustive sampling over 10.0 ns
+Mean_Delta_G_bind,-41.56,kcal/mol,Thermodynamic Binding Free Energy
+Std_Delta_G_bind,3.06,kcal/mol,Standard Deviation
+SEM_Delta_G_bind,0.10,kcal/mol,Standard Error of the Mean
+Top_Anchor_Residue,Asp114 (3.32),-20.41 kcal/mol,Primary ionic/H-bond anchor
+Second_Anchor_Residue,Phe389 (6.51),-4.15 kcal/mol,Hydrophobic stabilization

@@ -1,0 +1,41 @@
+# ChimeraX Interactive 3D Trajectory Player
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/dry_complex.pdb"
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/trajectory_dry_aligned.dcd"
+
+set bgColor #0F172A
+lighting soft
+graphics silhouettes true width 1 color #334155
+
+hide atoms
+show protein ribbon
+color protein #60A5FA
+transparency protein 20 ribbon
+
+# Highlight Molecule 1
+show :UNL atoms
+style :UNL stick
+color :UNL byhetero
+color :UNL & C #FB923C
+size :UNL stickRadius 0.35
+
+# Highlight Asp114 Salt Bridge Anchor
+show :114 atoms
+style :114 stick
+color :114 byhetero
+color :114 & C #EF4444
+size :114 stickRadius 0.28
+label :114 text "Asp114 (Ionic Lock)" height 1.2 color #F87171 offset 0,1.4,0
+
+# Hydrophobic binding pocket residues
+show :115,118,389,390,416 atoms
+style :115,118,389,390,416 stick
+color :115,118,389,390,416 byhetero
+color (:115,118,389,390,416) & C #94A3B8
+size :115,118,389,390,416 stickRadius 0.18
+
+view :UNL | :114
+zoom 1.25
+
+# Open trajectory GUI slider and start playing
+coordset slider #1
+coordset #1 1,1000,2 loop true

@@ -1,0 +1,9 @@
+Metric,Value,Unit,Interpretation
+Ligand_RMSD_Mean,1.38,Angstroms,Rigid high-affinity binding (< 2.0 A cutoff)
+Ligand_RMSD_Std,0.23,Angstroms,Minimal conformational wobble
+Protein_Backbone_RMSD_Mean,4.95,Angstroms,Natural GPCR loop flexibility
+Asp114_Salt_Bridge_Distance_Mean,3.01,Angstroms,Persistent electrostatic anchor
+Asp114_Salt_Bridge_Distance_Std,0.35,Angstroms,Tight coordinate locking
+Asp114_Occupancy_3_5A,92.8,Percent,High salt-bridge residency
+Asp114_Occupancy_4_0A,97.1,Percent,Electrostatic attraction presence
+Asp114_Ca_RMSF,0.97,Angstroms,Rigid binding pocket geometry

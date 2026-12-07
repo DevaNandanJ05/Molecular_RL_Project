@@ -1,0 +1,118 @@
+\documentclass[12pt,a4paper]{report}
+
+% ==========================================
+% PACKAGES & CONFIGURATION (KTU B.Tech Format)
+% ==========================================
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{times}              % Standard Times Roman typeface
+\usepackage[
+  a4paper,
+  top=1.0in,
+  bottom=1.0in,
+  left=1.25in,                  % Left margin for hard binding
+  right=1.0in
+]{geometry}
+
+\usepackage{setspace}
+\onehalfspacing                 % 1.5 Line Spacing requirement
+
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{multirow}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{cite}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{array}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref} % Clickable cross-references without colored borders
+
+% Explicitly set bibliography title to References
+\renewcommand{\bibname}{References}
+
+% ------------------------------------------
+% CHAPTER & SECTION TITLE FORMATTING
+% ------------------------------------------
+\titleformat{\chapter}[display]
+  {\normalfont\huge\bfseries\centering}{\chaptertitlename\ \thechapter}{14pt}{\Huge}
+\titlespacing*{\chapter}{0pt}{10pt}{25pt}
+
+\titleformat{\section}
+  {\normalfont\Large\bfseries}{\thesection}{1em}{}
+\titlespacing*{\section}{0pt}{18pt}{8pt}
+
+\titleformat{\subsection}
+  {\normalfont\large\bfseries}{\thesubsection}{1em}{}
+\titlespacing*{\subsection}{0pt}{14pt}{6pt}
+
+\titleformat{\subsubsection}
+  {\normalfont\normalsize\bfseries}{\thesubsubsection}{1em}{}
+\titlespacing*{\subsubsection}{0pt}{10pt}{4pt}
+
+% ------------------------------------------
+% TABLE OF CONTENTS & NUMBERING DEPTH
+% ------------------------------------------
+\setcounter{secnumdepth}{3}
+\setcounter{tocdepth}{3}
+
+% ------------------------------------------
+% DOCUMENT CONTENT
+% ------------------------------------------
+\begin{document}
+
+% Front matter page numbering (Roman numerals)
+\pagenumbering{roman}
+\setcounter{page}{1}
+
+% Front Matter
+% \input{frontmatter/titlepage.tex}
+% \input{frontmatter/certificate.tex}
+% \input{frontmatter/declaration.tex}
+\input{frontmatter/abstract.tex}
+\input{frontmatter/acknowledgement.tex}
+
+\tableofcontents
+\clearpage
+\phantomsection
+\addcontentsline{toc}{chapter}{List of Figures}
+\listoffigures
+\clearpage
+\phantomsection
+\addcontentsline{toc}{chapter}{List of Tables}
+\listoftables
+\clearpage
+\input{frontmatter/abbreviations.tex}
+
+% Main matter page numbering (Arabic numerals)
+\newpage
+\pagenumbering{arabic}
+\setcounter{page}{1}
+
+% Chapter 1: Introduction (Authored by you)
+\input{chapters/ch1_introduction.tex}
+
+% Chapter 2: Literature Review (Assigned to teammate - modular placeholder)
+\input{chapters/ch2_literature_review.tex}
+
+% Chapter 3: System Design (Authored by you)
+\input{chapters/ch3_system_design.tex}
+
+% Chapter 4: Conclusion
+\input{chapters/ch4_conclusion.tex}
+
+% References
+\clearpage
+\phantomsection
+\renewcommand{\bibname}{References}
+\addcontentsline{toc}{chapter}{References}
+\bibliographystyle{IEEEtran}
+\nocite{*}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,51 @@
+# ==============================================================================
+# Linux GPU Dockerfile for Molecular RL (MolGPT + PPO + Vina + PLIP)
+# Base: PyTorch 2.2.0 with CUDA 12.1 and cuDNN 8 Runtime
+# ==============================================================================
+
+FROM pytorch/pytorch:2.2.0-cuda12.1-cudnn8-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV TORCH_CUDA_ARCH_LIST="7.0;7.5;8.0;8.6;8.9;9.0"
+
+WORKDIR /app
+
+# 1. Install Linux system utilities and OpenBabel
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    wget \
+    curl \
+    build-essential \
+    openbabel \
+    libopenbabel-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Download official static AutoDock Vina 1.2.5 binary for Linux
+RUN wget -q https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2.5/vina_1.2.5_linux_x86_64 -O /usr/local/bin/vina \
+    && chmod +x /usr/local/bin/vina
+
+# 3. Install Molecular RL dependencies (PyTorch & CUDA are already in the base image)
+RUN pip install --no-cache-dir \
+    rdkit \
+    openbabel-wheel \
+    "transformers>=4.30.0" \
+    tokenizers \
+    "plip>=2.3.0" \
+    pandas \
+    scikit-learn \
+    tensorboard \
+    biopython
+
+# 4. Copy linux_hpc_env directory into container
+COPY . /app
+
+# 5. Create runtime directories and symlink Linux Vina to /app/bin/vina
+RUN mkdir -p /app/bin /app/checkpoints/hpc_max_run /app/logs/hpc_max_run /app/data/temp \
+    && ln -sf /usr/local/bin/vina /app/bin/vina
+
+# 6. Default Entrypoint: Launch GPU-accelerated training
+ENTRYPOINT ["python", "-u", "scripts/train_ppo_hpc_max.py"]
+
+# Default: GPU execution with 16 parallel CPU docking workers
+CMD ["--timesteps", "250000", "--batch-size", "256", "--workers", "16"]

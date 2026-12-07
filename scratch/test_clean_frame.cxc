@@ -1,0 +1,43 @@
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/dry_complex.pdb"
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/trajectory_dry_aligned.dcd" coordset #1
+
+# Clean styling:
+set bgColor white
+lighting soft
+graphics silhouettes true width 1.2 color #444444
+
+# Hide all atoms first
+hide atoms
+
+# Show DRD2 protein as smooth semi-transparent ribbon:
+show protein ribbon
+color protein #A0C4DF
+transparency protein 20 ribbon
+
+# Show Molecule 1 (ligand) as bright sticks with element colors:
+show :UNL atoms
+style :UNL stick
+color :UNL byhetero
+color :UNL & C #E65100
+size :UNL stickRadius 0.35
+
+# Key binding site residues within 5A:
+show :114,386,390,393,412,416 atoms
+style :114,386,390,393,412,416 stick
+color :114,386,390,393,412,416 byhetero
+color (:114,386,390,393,412,416) & C #90A4AE
+size :114,386,390,393,412,416 stickRadius 0.2
+
+# Color Asp114 specifically:
+color :114 & C #E53935
+
+# Label Asp114:
+label :114 text "Asp114 (Salt Bridge)" height 1.0 color #B71C1C offset 0,1.5,0
+
+# Focus view on ligand and binding site:
+view :UNL | :114
+zoom 1.1
+
+# Save a test frame:
+save "c:/Users/devan/OneDrive/Desktop/final project/scratch/test_single_frame.png" width 1280 height 720
+exit

@@ -1,0 +1,254 @@
+\chapter{Literature Review}
+\label{ch:literature_review}
+
+The literature reviewed in this chapter examines two connected domains: (1) Deep Generative Models for molecular string/graph representation, and (2) Reinforcement Learning frameworks for Structure-Based Drug Design. Five seminal benchmark studies are critically analyzed, establishing the scientific background and directly motivating the proposed IF-ARS framework.
+
+% ----------------------------------------------------
+% SECTION 2.1: BASE PAPER - QADD FRAMEWORK
+% ----------------------------------------------------
+\section{Review of Base Paper: QADD Framework (Fang et al., 2023)}
+\label{sec:lit_qadd}
+
+\noindent \textbf{Title:} De Novo Drug Design by Iterative Multiobjective Deep Reinforcement Learning with Graph-Based Molecular Quality Assessment \cite{basepaper_fang2023qadd} \\
+\textbf{Authors \& Publication:} Y. Fang, X. Pan, and H.-B. Shen, \textit{Bioinformatics}, vol. 39, no. 4, btad157, April 2023.
+
+\subsection{Overview}
+Fang et al. introduced QADD (Quality-Assessed De Novo Drug Design), an iterative multiobjective deep reinforcement learning pipeline designed to generate drug-like small molecules with high binding affinities toward target proteins. The authors observe that conventional deep generative models frequently optimize superficial 2D properties (such as QED or synthetic accessibility) while producing false-positive candidates that fail in actual 3D pocket docking simulations. QADD addresses this by coupling a graph-based molecular generator with a Graph Isomorphism Network (GIN) quality assessment model ($\text{QAscore}$) to evaluate generated compounds iteratively.
+
+\subsection{Methodology}
+QADD operates via a dual-loop framework. Molecular candidates are represented as 2D graphs $G = (V, E)$ where nodes $V$ denote heavy atoms and edges $E$ denote covalent bonds. A Graph Neural Network (GNN) acts as a Quality Assessment (QA) model, trained on benchmark bioactive datasets to output a continuous $\text{QAscore}$. In the RL optimization phase, a Multi-Objective Deep Q-Network (DQN) generates molecules action-by-action by adding atoms or bonds. The reward function combines the GNN $\text{QAscore}$ with empirical docking scores calculated via AutoDock Vina against target proteins like DRD2. Crucially, QADD employs an iterative retraining mechanism: newly generated high-scoring molecules are periodically pooled to retrain the GNN evaluator, sharpening its discrimination capability over time.
+
+\subsection{Advantages}
+\begin{itemize}
+    \item Jointly optimizes multiple desirable chemical properties alongside binding affinity.
+    \item The GNN $\text{QAscore}$ provides a smoother surrogate reward landscape compared to noisy raw docking scores.
+    \item Demonstrates superior performance over traditional single-objective RL baselines on DRD2 target generation.
+\end{itemize}
+
+\subsection{Limitations \& Research Gap}
+Despite its strengths, QADD exhibits notable limitations:
+\begin{enumerate}
+    \item \textbf{Global Molecular Rewards without 3D Interaction Attribution:} QADD assigns a single scalar docking score to the entire completed molecular graph. The reward function does not attribute docking quality to specific atom-level 3D non-covalent interactions (such as hydrogen bonds or salt bridges with critical pocket residues), leaving the policy unable to identify which functional groups drove binding.
+    \item \textbf{2D Graph Generation vs. 3D Pocket Reality:} Molecular generation occurs entirely in 2D graph space; 3D spatial conformations and pocket steric clashes are evaluated only after complete graph assembly during docking.
+    \item \textbf{Computational Retraining Overhead:} The iterative surrogate GNN requires periodic retraining from scratch for new targets, lacking generalizable pre-trained prior representations.
+\end{enumerate}
+
+% ----------------------------------------------------
+% SECTION 2.2: SUPPORTING PAPER 1 - SELF-ATTENTION TOKEN REWARDS
+% ----------------------------------------------------
+\section{Review of Supporting Paper 1: Self-Attention Token Rewards (Pereira et al., 2023)}
+\label{sec:lit_pereira}
+
+\noindent \textbf{Title:} Enhancing Reinforcement Learning for De Novo Molecular Design Applying Self-Attention Mechanisms \cite{supportingpaper1_pereira2023} \\
+\textbf{Authors \& Publication:} T. O. Pereira, M. Abbasi, and J. P. Arrais, \textit{Briefings in Bioinformatics}, vol. 24, no. 6, bbad368, November 2023.
+
+\subsection{Overview}
+Pereira et al. addressed the credit assignment problem in sequence-based molecular generation by introducing a token-level reward shaping framework. Rather than evaluating a generated SMILES string as a monolithic entity, the authors leveraged the internal Multi-Head Self-Attention (MHSA) weights of a pre-trained Transformer-Encoder to identify structurally important SMILES tokens and assign localized reward multipliers during RL optimization.
+
+\subsection{Methodology}
+The architecture comprises three main components: (1) An RNN/LSTM Generative Agent that samples SMILES tokens autoregressively; (2) A Transformer-Encoder (BERT-style) trained with Masked Language Modeling (MLM) to extract contextual token embeddings and self-attention weights; and (3) A Multi-Layer Perceptron (MLP) property predictor estimating biological affinity ($\text{pIC}_{50}$) and Synthetic Accessibility Score (SAS). During RL training, attention weights from the Transformer-Encoder identify tokens corresponding to active functional groups. Tokens receiving attention scores above an importance threshold ($I$) receive multiplied reward values ($R \times I$), guiding the generator to retain favorable sub-structures.
+
+\subsection{Advantages}
+\begin{itemize}
+    \item Introduces localized, token-level reward assignment, helping the RL agent identify which specific SMILES tokens contribute to favorable property predictions.
+    \item Improves optimization success rate to $78.1\%$ when generating targeted inhibitors for ubiquitin-specific protein 7 (USP7).
+    \item Successfully highlights key functional groups (e.g., aromatic rings, carbonyl groups) within 1D string representations.
+\end{itemize}
+
+\subsection{Limitations \& Research Gap}
+\begin{enumerate}
+    \item \textbf{Sequence Attention vs. Physical 3D Interactions:} Learned self-attention weights reflect statistical token co-occurrence patterns within 1D chemical text. This attention does not directly establish physical, non-covalent interactions (such as directional electrostatic salt bridges or steric fits) inside a three-dimensional receptor pocket.
+    \item \textbf{Absence of 3D Docking in the Optimization Loop:} Molecular docking is conducted purely as an offline post-hoc evaluation step, leaving the policy ungrounded with respect to actual target pocket geometry during training.
+\end{enumerate}
+
+% ----------------------------------------------------
+% SECTION 2.3: SUPPORTING PAPER 2 - 3D-MCTS FRAGMENT SEARCH
+% ----------------------------------------------------
+\section{Review of Supporting Paper 2: 3D-MCTS Fragment-Based Pocket Search (Du et al., 2023)}
+\label{sec:lit_du}
+
+\noindent \textbf{Title:} A Flexible Data-Free Framework for Structure-Based De Novo Drug Design with Reinforcement Learning \cite{du2023flexible} \\
+\textbf{Authors \& Publication:} H. Du, D. Jiang, O. Zhang, et al., \textit{Chemical Science}, vol. 14, no. 43, pp. 12166--12181, October 2023.
+
+\subsection{Overview}
+Du et al. introduced 3D-MCTS, a structure-based \textit{de novo} drug design framework that combines Monte Carlo Tree Search (MCTS) with 3D fragment-based molecular editing directly inside protein binding pockets. Rather than utilizing a conventional neural-network RL generator, 3D-MCTS executes tree search rollouts that assemble drug-like chemical fragments under retrosynthetic BRICS rules, evaluated via 3D pocket docking simulations.
+
+\subsection{Methodology}
+The search process constructs a search tree of molecular states inside the target 3D pocket. Starting from a core anchor fragment, 3D-MCTS iteratively executes four phases: Selection, Expansion, Simulation, and Backpropagation. Fragment additions follow BRICS rules to ensure synthetic plausibility. During expansion, newly introduced fragments undergo local force-field energy minimization using Gnina to adjust dihedral angles. Real-time energy-constraint pruning eliminates search branches exhibiting severe steric clashes with pocket walls. Candidate evaluations rely on AutoDock Vina / Gnina docking scores and QED.
+
+\subsection{Advantages}
+\begin{itemize}
+    \item Fragment-based construction under BRICS rules guarantees high synthetic accessibility ($\text{SAS} > 0.75$) and realistic 3D geometries.
+    \item Real-time force-field energy pruning eliminates unviable search branches early, reducing docking computation costs.
+    \item Data-free operation: does not require large pre-training datasets of active ligands.
+\end{itemize}
+
+\subsection{Limitations \& Research Gap}
+\begin{enumerate}
+    \item \textbf{Whole-Molecule Docking Rewards without Localized Credit:} MCTS backpropagation relies on a single scalar docking energy score for the assembled molecule, providing no localized credit attribution to individual fragments or interacting contacts.
+    \item \textbf{Combinatorial Search Latency:} Tree depth scales exponentially with molecular size, leading to high search latency (over 2200 seconds per 100 generated molecules).
+\end{enumerate}
+
+% ----------------------------------------------------
+% SECTION 2.4: SUPPORTING PAPER 3 - DEEPICL INTERACTION-GUIDED
+% ----------------------------------------------------
+\section{Review of Supporting Paper 3: DeepICL Interaction-Guided Generation (Zhung et al., 2024)}
+\label{sec:lit_zhung}
+
+\noindent \textbf{Title:} 3D Molecular Generative Framework for Interaction-Guided Drug Design \cite{zhung2024deepicl} \\
+\textbf{Authors \& Publication:} W. Zhung, H. Kim, and W. Y. Kim, \textit{Nature Communications}, vol. 15, art. no. 2688, March 2024.
+
+\subsection{Overview}
+Zhung et al. developed DeepICL, a 3D molecular generative framework that incorporates local protein-ligand non-covalent interaction patterns as prior conditioning vectors. Rather than optimizing generation via an active reinforcement learning loop, DeepICL profiles 3D protein pockets into explicit interaction conditions (hydrogen bonds, salt bridges, $\pi$-stacking) and trains a generative model to sample ligand atoms conditioned on these target spatial features.
+
+\subsection{Methodology}
+DeepICL operates in two distinct stages:
+\begin{enumerate}
+    \item \textbf{Pocket Interaction Profiling:} Utilizes the Protein-Ligand Interaction Profiler (PLIP) to extract non-covalent interaction patterns from known PDB complex crystal structures, mapping spatial interaction conditions onto protein pocket atoms.
+    \item \textbf{Interaction-Conditioned 3D Generation:} A 3D conditional Variational Autoencoder (cVAE) sequentially generates ligand atoms inside the pocket. Atom placement probabilities at coordinate $(x, y, z)$ are conditioned on spatial interaction vectors.
+\end{enumerate}
+
+\subsection{Advantages}
+\begin{itemize}
+    \item Incorporates explicit 3D non-covalent interaction types (salt bridges, hydrogen bonds) into spatial generation.
+    \item Achieves high binding pose stability, chemical diversity, and structural novelty across unseen targets.
+    \item Site-specific interaction conditioning enables the design of mutant-selective targeted inhibitors.
+\end{itemize}
+
+\subsection{Limitations \& Research Gap}
+\begin{enumerate}
+    \item \textbf{Static Generation Condition vs. Dynamic RL Feedback:} Interaction profiles serve strictly as static input conditions for a generative cVAE. The framework does not incorporate an active reinforcement learning feedback loop to iteratively optimize candidate quality based on dynamic docking simulations.
+    \item \textbf{Point-Cloud Reconstruction Challenges:} Generating in continuous 3D point-cloud space requires complex post-processing heuristics to infer discrete covalent bonds and valid 2D chemical topologies.
+\end{enumerate}
+
+% ----------------------------------------------------
+% SECTION 2.5: SUPPORTING PAPER 4 - MOFF FUNCTIONAL-FRAGMENT RL
+% ----------------------------------------------------
+\section{Review of Supporting Paper 4: MOFF Functional-Fragment RL (Wang et al., 2025)}
+\label{sec:lit_wang}
+
+\noindent \textbf{Title:} Improving Covalent and Noncovalent Molecule Generation via Reinforcement Learning with Functional Fragments \cite{wang2025improving} \\
+\textbf{Authors \& Publication:} Y. Wang, Z. Wang, Y. Li, P. Yan, and X. Li, \textit{Journal of Chemical Information and Modeling}, vol. 65, no. 12, pp. 5934--5944, June 2025.
+
+\subsection{Overview}
+Wang et al. proposed MOFF (Molecule Generation with Functional Fragments), a graph-based reinforcement learning framework designed to automate the discovery of covalent and noncovalent small-molecule drugs. Recognizing that unconstrained atom-by-atom generation can yield synthetically infeasible structures, MOFF assembles predefined functional chemical fragments categorized by pharmacological roles (Hinge Binders, Linkers, Warheads).
+
+\subsection{Methodology}
+MOFF extracts 56,067 unique fragments from ChEMBL active kinase inhibitors using CReM bond-splitting rules, filtering them into 164 functional fragment building blocks. The model employs a Graph Neural Network (GNN) encoder paired with three fully connected policy networks $(\pi_1, \pi_2, \pi_3)$ governing attachment site, fragment selection, and connection orientation. Docking scores computed via AutoDock-GPU serve as reward signals to update policy parameters using Munchausen Soft Actor-Critic (MSAC) RL with Prioritized Experience Replay (PER).
+
+\subsection{Advantages}
+\begin{itemize}
+    \item Fragment-level assembly maintains high chemical plausibility and structural validity.
+    \item Supports both covalent and noncovalent inhibitor design targeting kinase pockets (BTK and EGFR).
+    \item Accelerates docking simulation times using GPU-parallelized AutoDock-GPU.
+\end{itemize}
+
+\subsection{Limitations \& Research Gap}
+\begin{enumerate}
+    \item \textbf{Absence of 3D Interaction Attribution:} While the docking reward successfully guides fragment-level policy learning, it relies on a single scalar docking score for the assembled molecule and does not explicitly attribute credit according to individual 3D protein-ligand contacts.
+    \item \textbf{Coarse Credit Allocation:} The policy cannot distinguish whether a high docking score was achieved through favorable electrostatic contacts with key catalytic residues or through non-specific hydrophobic burial.
+\end{enumerate}
+
+% ----------------------------------------------------
+% SECTION 2.5.5: ARCHITECTURAL ANALYSIS OF QADD
+% ----------------------------------------------------
+\subsection{Detailed Architectural Analysis of QADD}
+\label{subsec:arch_qadd}
+In the QADD framework (Fang et al., 2023), molecular graph generation is modeled as a Markov Decision Process (MDP) $(\mathcal{S}, \mathcal{A}, \mathcal{P}, \mathcal{R}, \gamma)$. The state space $\mathcal{S}$ consists of valid molecular subgraphs. The action space $\mathcal{A}$ includes adding a new atom from a predefined set $\{\text{C}, \text{N}, \text{O}, \text{F}, \text{P}, \text{S}, \text{Cl}, \text{Br}\}$, adding a bond between existing nodes, or terminating generation.
+
+To calculate the surrogate quality score ($\text{QAscore}$), a Graph Isomorphism Network (GIN) processes the node feature matrix $\mathbf{X} \in \mathbb{R}^{|V| \times d}$ and adjacency matrix $\mathbf{A} \in \{0, 1\}^{|V| \times |V|}$. Node representations at layer $k$ are updated via:
+\begin{equation}
+    h_v^{(k)} = \text{MLP}^{(k)} \left( \left(1 + \epsilon^{(k)}\right) h_v^{(k-1)} + \sum_{u \in \mathcal{N}(v)} h_u^{(k-1)} \right)
+\end{equation}
+Graph-level readout aggregates node embeddings across all layers:
+\begin{equation}
+    h_G = \text{CONCAT}\left( \text{READOUT}\left(\{h_v^{(k)} \mid v \in V\}\right) \mid k = 0, 1, \dots, K \right)
+\end{equation}
+While QADD's multiobjective DQN successfully balances $\text{QAscore}$ and Vina docking rewards, its node-by-node construction requires over 15 decision steps per molecule, and the final reward is backpropagated as a uniform scalar across all historical action steps.
+
+% ----------------------------------------------------
+% SECTION 2.5.6: ANALYSIS OF TOKEN-LEVEL ATTENTION REWARDS
+% ----------------------------------------------------
+\subsection{Detailed Analysis of Token-Level Attention Rewards}
+\label{subsec:arch_attention}
+The framework by Pereira et al. (2023) utilizes a Transformer-Encoder with Multi-Head Self-Attention (MHSA). Given input sequence embeddings $\mathbf{H}_0 \in \mathbb{R}^{L \times d}$, layer $l$ computes queries $\mathbf{Q}$, keys $\mathbf{K}$, and values $\mathbf{V}$:
+\begin{equation}
+    \mathbf{Q} = \mathbf{H}_{l-1} \mathbf{W}_Q, \quad \mathbf{K} = \mathbf{H}_{l-1} \mathbf{W}_K, \quad \mathbf{V} = \mathbf{H}_{l-1} \mathbf{W}_V
+\end{equation}
+Self-attention matrix $\mathbf{A} \in \mathbb{R}^{L \times L}$ is computed via scaled dot-product:
+\begin{equation}
+    \mathbf{A} = \text{softmax}\left( \frac{\mathbf{Q} \mathbf{K}^T}{\sqrt{d_k}} \right)
+\end{equation}
+Token importance $I_j$ for SMILES token $j$ is calculated by averaging attention weights from the \texttt{[CLS]} token across all attention heads $H$:
+\begin{equation}
+    I_j = \frac{1}{H} \sum_{h=1}^{H} \mathbf{A}_{h, [\text{CLS}], j}
+\end{equation}
+While this mechanism highlights pharmacophoric tokens in 1D text, attention weights are derived purely from sequence self-attention on ChEMBL text patterns, possessing no awareness of 3D physical pocket boundaries or atomic steric overlaps.
+
+% ----------------------------------------------------
+% SECTION 2.6: COMPARISON OF REVIEWED WORK
+% ----------------------------------------------------
+\section{Comparison of Reviewed Work}
+\label{sec:lit_comparison}
+
+Table~\ref{tab:lit_comparison} summarizes the five reviewed benchmark papers along key technical dimensions: core finding, evaluation method, credit assignment mechanism, and primary research gap relevant to structure-based design.
+
+\begin{table}[htbp]
+\centering
+\caption{Systematic Comparison of Reviewed Literature in Molecular Generation}
+\label{tab:lit_comparison}
+\small
+\renewcommand{\arraystretch}{1.35}
+\begin{tabularx}{\textwidth}{|p{0.32\textwidth}|X|X|}
+\hline
+\textbf{Paper Name} & \textbf{Key Finding} & \textbf{Research Gap} \\
+\hline
+\textbf{De Novo Drug Design by Iterative Multiobjective Deep Reinforcement Learning with Graph-Based Molecular Quality Assessment} (Fang et al., 2023) & Combines graph-based quality assessment with multiobjective deep RL. & Uses global molecular rewards without explicit atom-level 3D interaction attribution. \\
+\hline
+\textbf{Enhancing Reinforcement Learning for De Novo Molecular Design Applying Self-Attention Mechanisms} (Pereira et al., 2023) & Uses self-attention to assign rewards to important SMILES tokens. & Token importance is learned from sequence attention, not explicit 3D interactions. \\
+\hline
+\textbf{A Flexible Data-Free Framework for Structure-Based De Novo Drug Design with Reinforcement Learning} (Du et al., 2023) & Uses MCTS and fragment-based editing within a 3D protein pocket. & Relies on whole-molecule docking rewards without localized interaction-based credit. \\
+\hline
+\textbf{3D Molecular Generative Framework for Interaction-Guided Drug Design} (Zhung et al., 2024) & Uses protein--ligand interaction information to guide 3D molecular generation. & Uses interactions as generation conditions rather than dynamic RL reward feedback. \\
+\hline
+\textbf{Improving Covalent and Noncovalent Molecule Generation via Reinforcement Learning with Functional Fragments} (Wang et al., 2025) & Combines functional-fragment generation, RL, and AutoDock-GPU. & Does not explicitly attribute rewards to individual 3D protein--ligand interactions. \\
+\hline
+\end{tabularx}
+\end{table}
+
+% ----------------------------------------------------
+% SECTION 2.7: RESEARCH GAP IDENTIFICATION
+% ----------------------------------------------------
+\section{Research Gap Identification}
+\label{sec:lit_research_gap}
+
+The reviewed literature demonstrates substantial progress in deep generative modelling, reinforcement learning, structure-based molecular design, and protein--ligand interaction analysis. However, these approaches address different aspects of the molecular-generation problem.
+
+QADD, 3D-MCTS, and MOFF use docking-based molecular evaluation to guide optimization, but their reported reward mechanisms do not explicitly attribute the docking reward to individual protein--ligand interactions. Pereira et al. introduce token-level reward assignment using self-attention, but this approach does not directly ground token importance in physical interactions within a three-dimensional protein pocket. DeepICL uses explicit protein--ligand interaction information to guide 3D molecular generation, but it does not implement the specific interaction-driven RL reward-shaping mechanism proposed here.
+
+The identified research opportunity is to connect dynamic three-dimensional protein--ligand interaction information with localized reward assignment in a molecular-generation reinforcement-learning loop.
+
+To address this opportunity, the proposed IF-ARS framework aims to extract interactions from docked protein--ligand complexes, map the interacting ligand atoms to their corresponding SMILES generation actions, and use this information to shape the rewards used during RL optimization. Its effectiveness will be evaluated against a baseline without interaction-based reward shaping.
+
+% ----------------------------------------------------
+% SECTION 2.8: TECHNICAL CLARIFICATIONS
+% ----------------------------------------------------
+\section{Methodological Clarifications: Mapping Mechanics and Terminology}
+\label{sec:methodological_clarifications}
+
+To ensure technical precision and avoid ambiguities in credit assignment and nomenclature, two core methodological aspects of the proposed approach are explicitly clarified:
+
+\subsection{Atom-to-Token Action Mapping Mechanics}
+\label{subsec:atom_token_mapping}
+A critical distinction exists between physical 3D interaction detection and sequence-level policy optimization. The Protein-Ligand Interaction Profiler (PLIP) identifies interacting ligand atoms in Cartesian space (e.g., nitrogen or oxygen atoms participating in an electrostatic salt bridge or hydrogen bond with residue $\text{Asp114}^{3.32}$). However, because the generative policy samples discrete tokens within an autoregressive SMILES vocabulary, atomic coordinates cannot be credited directly without an explicit \textbf{atom-to-token action mapping}.
+
+In canonical SMILES representations, an individual heavy atom does not necessarily correspond to a single token (e.g., multi-character halogen tokens such as \texttt{Cl} and \texttt{Br}, or atoms carrying explicit chiral and hydrogen specifications such as \texttt{[C@@H]}). Furthermore, branching tokens (parentheses \texttt{(}, \texttt{)}) and ring-closure numeric digits designate topological graph connectivity rather than physical atoms. In our implementation, RDKit establishes a bijective mapping between the parsed molecular graph's atom indices and the corresponding sequence token indices. Interacting atoms resolved by PLIP are cross-referenced against this index table, ensuring that shaped reward bonuses are accurately attributed to the specific generation actions that assembled the interacting functional pharmacophore.
+
+\subsection{Harmonizing IF-ARS and IF-ARoS Terminology}
+\label{subsec:ifars_vs_ifaros}
+To maintain consistent scientific terminology throughout this work, we distinguish between the spatial reward mechanism and the temporal training curriculum:
+\begin{itemize}
+    \item \textbf{IF-ARS (Interaction Fingerprint-Augmented Reward Shaping):} Denotes the spatial credit assignment engine that evaluates docked 3D ligand poses via PLIP, computes continuous graduated affinity scaling, and injects pharmacophore interaction bonuses (specifically rewarding the $\text{Asp114}$ salt bridge).
+    \item \textbf{IF-ARoS (Interaction-Forced Adaptive Reward Scheduling):} Denotes the multi-phase temporal curriculum scheduler that dynamically modulates hyperparameter weights ($\beta_{\text{KL}}$, $w_{\text{asp114}}$, and diversity penalties) across training iterations (Warm-Up, Ramp-Up, and Full Exploitation).
+\end{itemize}
+These two components operate symbiotically: IF-ARS provides the instantaneous biophysical reward signal, while IF-ARoS adaptively regulates its optimization pressure over the training trajectory to prevent early reward collapse.

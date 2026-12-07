@@ -1,0 +1,46 @@
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/dry_complex.pdb"
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/trajectory_dry_aligned.dcd"
+
+set bgColor white
+lighting soft
+graphics silhouettes true width 1 color #333333
+
+hide atoms
+show protein ribbon
+color protein #90CAF9
+transparency protein 25 ribbon
+
+# Ligand Molecule 1
+show :UNL atoms
+style :UNL stick
+color :UNL byhetero
+color :UNL & C #FF6F00
+size :UNL stickRadius 0.35
+
+# Key pocket residue Asp114
+show :114 atoms
+style :114 stick
+color :114 byhetero
+color :114 & C #D32F2F
+size :114 stickRadius 0.28
+label :114 text "Asp114 (Ionic Lock)" height 1.2 color #B71C1C offset 0,1.4,0
+
+# Hydrophobic binding pocket residues
+show :115,118,389,390,416 atoms
+style :115,118,389,390,416 stick
+color :115,118,389,390,416 byhetero
+color (:115,118,389,390,416) & C #B0BEC5
+size :115,118,389,390,416 stickRadius 0.18
+
+view :UNL | :114
+zoom 1.25
+
+# Save a preview frame to verify styling
+save "c:/Users/devan/OneDrive/Desktop/final project/scratch/preview_frame.png" width 1280 height 720
+
+# Record movie over the 10 ns trajectory (frames 1 to 1000, stepping by 5 = 200 frames total, 50 ps per frame)
+movie record size 1280,720
+coordset #1 1,1000,5
+wait 200
+movie encode "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/molecule_1_10ns_trajectory.mp4" quality high
+exit

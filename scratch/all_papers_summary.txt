@@ -1,0 +1,105 @@
+[1] Basepaper.pdf
+   Title: OP-CBIO230157 1..10
+   Author: Unknown Author
+   Subject/DOI:  | 
+   Date: D:20260708134232+00'00'
+   First lines: Systems biology // De novo drug design by iterative multiobjective deep // reinforcement learning with graph-based molecular // quality assessment // Yi Fang, Xiaoyong Pan ,* Hong-Bin Shen *
+--------------------------------------------------
+[2] btad157.pdf
+   Title: OP-CBIO230157 1..10
+   Author: Unknown Author
+   Subject/DOI:  | 
+   Date: D:20260714164443+00'00'
+   First lines: Systems biology // De novo drug design by iterative multiobjective deep // reinforcement learning with graph-based molecular // quality assessment // Yi Fang, Xiaoyong Pan ,* Hong-Bin Shen *
+--------------------------------------------------
+[3] d3dd00194f.pdf
+   Title: SPOTLIGHT: structure-based prediction and optimization tool for ligand generation on hard-to-drug targets – combining deep reinforcement learning with physics-based de novo drug design
+   Author: Venkata Sai Sreyas Adury
+   Subject/DOI: Digital Discovery (2024), 3, 705-718, doi:10.1039/D3DD00194F | 10.1039/D3DD00194F
+   Date: D:20260318230218+00'00'
+   First lines: SPOTLIGHT: structure-based prediction and // optimization tool for ligand generation on hard-to- // drug targets – combining deep reinforcement // learning with physics-based de novo drug design † // Venkata Sai Sreyas Adury and Arnab Mukherjee *
+--------------------------------------------------
+[4] gkaf361.pdf
+   Title: PLIP 2025: introducing protein&ndash;protein interactions to the protein&ndash;ligand interaction profiler
+   Author: Schake Philipp, Bolz Sarah Naomi, Linnemann Katja, Schroeder Michael
+   Subject/DOI: DOI: 10.1093/nar/gkaf361 , 53, Web Server issue, 10-5-2025. Abstract: PLIP, the protein&ndash;ligand&nbsp;interaction profiler, analyses molecular interactions in protein structures. PLIP detects eight types of non-covalent interactions. Initially focused on small-molecule, DNA, and RNA interactions to a protein, the current release incorporates protein&ndash;protein interactions. We document the usefulness of this feature by comparing PLIP interactions of the cancer drug venetoclax with the native protein&ndash;protein interaction of Bcl-2 and BAX. PLIP reveals how the drug mimics the native interaction, as there is critical overlap in the interaction profiles. PLIP is available as a web server, source code with containers, and Jupyter notebook. The PLIP web server is online at https:&sol;&sol;plip-tool.biotec.tu-dresden.de. | 10.1093/nar/gkaf361
+   Date: D:20260730161106+00'00'
+   First lines: Nucleic Acids Research , 2025, 53 , W463–W465 // https://doi.org/10.1093/nar/gkaf361 // Advance access publication date: 10 May 2025 // Web Server issue // PLIP 2025: introducing prot ein–prot ein int er actions t o the
+--------------------------------------------------
+[5] noveltypaper.pdf
+   Title: Uncertainty quantification with graph neural networks for efficient molecular design
+   Author: Lung-Yi Chen
+   Subject/DOI: Nature Communications, doi:10.1038/s41467-025-58503-0 | 10.1038/s41467-025-58503-0
+   Date: D:20250405140750+02'00'
+   First lines: Article https://doi.org/10.1038/s41467-025-58503-0 // Uncertainty quantiﬁcation with graph neural // networks for efﬁcient molecular design // Lung-Yi Chen 1 &Y i - P e iL i 1,2 // Optimizing molecular design across expansive chemical spaces presents
+--------------------------------------------------
+[6] plip.pdf
+   Title: 
+   Author: 
+   Subject/DOI:  | 
+   Date: D:20150702112616-07'00'
+   First lines: NucleicAcidsResearch,2015 1 // doi:10.1093/nar/gkv315 // PLIP: fully automated protein–ligand interaction // proﬁler // Sebastian Salentin1, Sven Schreiber1, V. Joachim Haupt1, Melissa F. Adasme1,2 and
+--------------------------------------------------
+[7] s13321-025-01006-3.pdf
+   Title: Activity cliff-aware reinforcement learning for de novo drug design
+   Author: Xiuyuan Hu 
+   Subject/DOI: Journal of Cheminformatics, https://doi.org/10.1186/s13321-025-01006-3 | 10.1186/s13321-025-01006-3
+   Date: D:20250421175650+02'00'
+   First lines: Hu et al. Journal of Cheminformatics           (2025) 17:54 // https://doi.org/10.1186/s13321-025-01006-3 // METHODOLOGY Open Access // © The Author(s) 2025. Open Access  This article is licensed under a Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 // International License, which permits any non-commercial use, sharing, distribution and reproduction in any medium or format, as long
+--------------------------------------------------
+[8] s41467-024-47011-2 (1).pdf
+   Title: 3D molecular generative framework for interaction-guided drug design
+   Author: Wonho Zhung
+   Subject/DOI: Nature Communications, doi:10.1038/s41467-024-47011-2 | 
+   Date: D:20240327135902+01'00'
+   First lines: Article https://doi.org/10.1038/s41467-024-47011-2 // 3D molecular generative framework for // interaction-guided drug design // Wonho Zhung 1, Hyeongwoo Kim1 &W o oY o u nK i m 1,2,3 // Deep generative modeling has a strong potential to accelerate drug design.
+--------------------------------------------------
+[9] s43588-024-00737-x.pdf
+   Title: Structure-based drug design with equivariant diffusion models
+   Author: Arne Schneuing
+   Subject/DOI: Nature Computational Science, doi:10.1038/s43588-024-00737-x | 10.1038/s43588-024-00737-x
+   Date: D:20241218150018+05'30'
+   First lines: Nature Computational Science | Volume 4 | December 2024 | 899–909 // 899 // nature computational science // https://doi.org/10.1038/s43588-024-00737-x // Brief Communication
+--------------------------------------------------
+[10] supportingpaper_1.pdf
+   Title: Enhancing reinforcement learning for de novo molecular design applying self-attention mechanisms
+   Author: 
+   Subject/DOI:  DOI: 10.1093/bib/bbad368, Briefings in Bioinformatics, 24(6), 00, 12 1 2023. Abstract: The drug discovery process can be significantly improved by applying deep reinforcement learning (RL) methods that learn to generate compounds with desired pharmacological properties. Nevertheless, RL-based methods typically condense the evaluation of sampled compounds into a single scalar value, making it difficult for the generative agent to learn the optimal policy. This work combines self-attention mechanisms and RL to generate promising molecules. The idea is to evaluate the relative significance of each atom and functional group in their interaction with the target, and to utilize this information for optimizing the Generator. Therefore, the framework for de novo drug design is composed of a Generator that samples new compounds combined with a Transformer-encoder and a biological affinity Predictor that evaluate the generated structures. Moreover, it takes the advantage of the knowledge encapsulated in the Transformer’s attention weights to evaluate each token individually. We compared the performance of two output prediction strategies for the Transformer: standard and masked language model (MLM). The results show that the MLM Transformer is more effective in optimizing the Generator compared with the state-of-the-art works. Additionally, the evaluation models identified the most important regions of each molecule for the biological interaction with the target. As a case study, we generated synthesizable hit compounds that can be putative inhibitors of the enzyme ubiquitin-specific protein 7 (USP7). | 
+   Date: D:20260708134447+00'00'
+   First lines: Tiago Pereira is a PhD student in Informatics Engineering at the Department of Informatics Engineering, University of Coimbra, Portugal. His research interest is // focused on deep learning, bioinformatics and drug discovery. // Maryam Abbasi is a researcher in Center for Informatics and Systems of the University of Coimbra (CISUC) at the University of Coimbra. Her research interest // combines the application and optimization of deep learning algorithms in de novo drug discovery. // Joel P . Arraisis an Associate Professor at the Department of Informatics Engineering at the University of Coimbra, Portugal.His research interests are in Deep
+--------------------------------------------------
+[11] supportingpaper_2.pdf
+   Title: OP-CBIO230744 1..10
+   Author: Unknown Author
+   Subject/DOI:  | 
+   Date: D:20260708134621+00'00'
+   First lines: Structural bioinformatics // Molecular generation strategy and optimization based on // A2C reinforcement learning in de novo drug design // Qian Wang 1,†, Zhiqiang Wei 1,†, Xiaotong Hu 1, Zhuoya Wang 2, Yujie Dong 3, Hao Liu 1,* // 1College of Computer Science and Technology, Ocean University of China, Qingdao, Shandong 266100, China
+--------------------------------------------------
+[12] supportingpaper_3.pdf
+   Title: AI-accelerated protein-ligand docking for SARS-CoV-2 is 100-fold faster with no significant change in detection
+   Author: Austin Clyde 
+   Subject/DOI: Scientific Reports, https://doi.org/10.1038/s41598-023-28785-9 | 10.1038/s41598-023-28785-9
+   Date: D:20230206115903+01'00'
+   First lines: 1 // Vol.:(0123456789)Scientific Reports |         (2023) 13:2105  | https://doi.org/10.1038/s41598-023-28785-9 // www.nature.com/scientificreports // AI‑accelerated protein‑ligand // docking for SARS‑CoV‑2 is 100‑fold
+--------------------------------------------------
+[13] supportingpaper_4.pdf
+   Title: A Reinforcement Learning-Guided Genetic Algorithm Integrating Medicinal Chemistry-Inspired Molecular Transformations
+   Author: Domenico Alberga, Vittoria Nanna, Maria Giovanna Eva Papadopoulos, Adolfo Ancona, Maria Cristina Lomuscio, and Giuseppe Felice Mangiatordi
+   Subject/DOI: J. Chem. Inf. Model. 2026.66:4576-4591 | 10.1021/acs.jcim.6c00397
+   Date: D:20260708065644-07'00'
+   First lines: AReinforcementLearning-GuidedGeneticAlgorithmIntegrating // MedicinalChemistry-InspiredMolecularTransformations // Domenico Alberga,* Vittoria Nanna, Maria Giovanna Eva Papadopoulos, Adolfo Ancona, // Maria Cristina Lomuscio, and Giuseppe Felice Mangiatordi* // CiteThis: J. Chem. Inf. Model. 2026, 66,4576−4591
+--------------------------------------------------
+[14] supportingpaper_5.pdf
+   Title: CSearch: chemical space search via virtual synthesis and global optimization
+   Author: Hakjean Kim 
+   Subject/DOI: Journal of Cheminformatics, https://doi.org/10.1186/s13321-024-00936-8 | 10.1186/s13321-024-00936-8
+   Date: D:20241205141305+01'00'
+   First lines: Kim et al. Journal of Cheminformatics          (2024) 16:137 // https://doi.org/10.1186/s13321-024-00936-8 // RESEARCH Open Access // © The Author(s) 2024. Open Access This article is licensed under a Creative Commons Attribution 4.0 International License, which // permits use, sharing, adaptation, distribution and reproduction in any medium or format, as long as you give appropriate credit to the
+--------------------------------------------------
+[15] supportingpaper_6.pdf
+   Title: Reinvent 4: Modern AI–driven generative molecule design
+   Author: Hannes H. Loeffler 
+   Subject/DOI: Journal of Cheminformatics, https://doi.org/10.1186/s13321-024-00812-5 | 10.1186/s13321-024-00812-5
+   Date: D:20240221130123+01'00'
+   First lines: Loeffler et al. Journal of Cheminformatics           (2024) 16:20 // https://doi.org/10.1186/s13321-024-00812-5 // SOFTWARE Open Access // © The Author(s) 2024. Open Access  This article is licensed under a Creative Commons Attribution 4.0 International License, which // permits use, sharing, adaptation, distribution and reproduction in any medium or format, as long as you give appropriate credit to the
+--------------------------------------------------

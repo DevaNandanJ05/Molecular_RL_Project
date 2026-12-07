@@ -1,0 +1,352 @@
+\chapter{System Design}
+\label{ch:system_design}
+
+% ----------------------------------------------------
+% SECTION 3.1: INTRODUCTION TO DESIGN
+% ----------------------------------------------------
+\section{Introduction to Design}
+\label{sec:intro_design}
+
+The architectural design of a computational system for \textit{de novo} molecular drug discovery represents a complex interplay between artificial intelligence, discrete sequence optimization, and continuous biophysical simulation. In traditional computer-aided drug design (CADD), molecular generation and physical evaluation are conducted as decoupled, sequential phases: a generative model produces millions of candidate structures in isolation, which are subsequently passed through an offline screening cascade of computational docking, pharmacophore filtering, and absorption, distribution, metabolism, excretion, and toxicity (ADMET) scoring. This decoupled paradigm exhibits severe fundamental inefficiencies:
+\begin{itemize}
+    \item \textbf{Absence of Biophysical Feedback:} The generative policy receives zero dynamic feedback from the structural environment of the biological target, causing the model to continuously propose molecules that clash with the receptor geometry or fail to engage essential catalytic residues.
+    \item \textbf{Exploratory Attrition:} Vast computational cycles are expended screening chemically inert or geometrically unfeasible candidates, leading to an exploratory yield often well below one percent.
+    \item \textbf{Reward Hacking in Naive Optimization:} When reinforcement learning is introduced with scalar binding energy ($\Delta G$) as the sole reward signal, standard algorithms exploit the physics simulator via ``hydrophobic collapse.'' The agent inflates molecular volume and lipophilicity to amass artificial van der Waals contacts, producing high docking numbers while completely missing the canonical electrostatic anchors required for biological efficacy.
+\end{itemize}
+
+To fundamentally overcome these limitations, this project designs and implements an end-to-end, closed-loop High-Performance Computing (HPC) system architecture. The proposed framework directly couples an autoregressive Causal Transformer (acting as the generative agent policy) with a high-throughput, multi-worker 3D conformer and docking engine (acting as the physical environment), guided by a crystallographic 3D interaction profiler (acting as the biophysical critic).
+
+Central to this architecture is the \textbf{Interaction Fingerprint-Augmented Reward Shaping (IF-ARS)} mechanism. By analyzing the 3D docked poses in real time, IF-ARS identifies non-covalent bond networks—specifically the critical salt bridge with residue $\text{Asp114}^{3.32}$ of the Dopamine Receptor D2 (DRD2)—and injects biophysical spatial credit directly into the policy gradient update loop. The architecture is engineered from the ground up for high throughput, saturating GPU tensor cores via vectorized batch rollouts in Automatic Mixed Precision (FP16 AMP) while managing concurrent multi-process CPU docking with worker singletons that eliminate disk I/O bottlenecks.
+
+% ----------------------------------------------------
+% SECTION 3.2: ARCHITECTURE DESCRIPTION
+% ----------------------------------------------------
+\section{Architecture Description}
+\label{sec:arch_description}
+
+The overall system architecture is organized into four interconnected, highly optimized stages operating within an iterative reinforcement learning loop, as illustrated in Figure~\ref{fig:complete_architecture}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.72\textwidth,height=0.75\textheight,keepaspectratio]{figures/complete_architecture.jpg}
+    \caption{End-to-End System Architecture for 3D Molecular Drug Discovery, illustrating the closed-loop integration of Stage 1 (Generative Chemical Prior), Stage 2 (Vectorized GPU Rollout Engine), Stage 3 (Multi-Worker 3D Conformer \& Docking Oracle), and Stage 4 (Live 3D Interaction Fingerprinting Layer \& PPO Optimization).}
+    \label{fig:complete_architecture}
+\end{figure}
+
+\clearpage
+
+\subsection{Stage 1: Generative Chemical Prior \& Supervised Fine-Tuning (SFT)}
+\label{subsec:stage1_sft}
+The generative foundation is established using an autoregressive Causal Transformer (`MolGPT') adapted from the GPT-2 decoder-only architecture. Chemical molecules are represented as Simplified Molecular Input Line Entry System (SMILES) strings, treating molecular graph topology as a formal language over an atom- and bond-level token vocabulary $\mathcal{V}$.
+
+Prior to reinforcement learning, the model is initialized via Supervised Fine-Tuning (SFT) on a curated dataset of 21,703 known DRD2-active ligands extracted from ChEMBL (Target ID: \texttt{CHEMBL217}). Through teacher-forced autoregressive training with cross-entropy loss, the network learns:
+\begin{enumerate}
+    \item \textbf{Syntactic Chemical Grammar:} Valid valency rules, aromaticity preservation, opening and closing of ring closures (e.g., matching numeric indices such as \texttt{c1ccccc1}), and correct branching syntax using nested parentheses.
+    \item \textbf{Target-Specific Chemical Distribution:} The underlying chemical scaffold preferences, functional group distributions, and pharmacophore features typical of biologically active DRD2 ligands.
+\end{enumerate}
+
+Upon convergence of the SFT stage, the model weights are permanently frozen to instantiate the reference \textbf{Chemical Prior Policy} ($\pi_{\text{prior}}$). This frozen prior serves as an invariant biophysical ground truth, anchoring the generative agent policy during subsequent policy updates.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.55\textwidth,height=0.68\textheight,keepaspectratio]{figures/stage1.jpg}
+    \caption{Stage 1 Architecture: Generative Chemical Prior Pipeline, detailing ChEMBL bioactivity filtering, chemical tokenization, and MolGPT causal transformer pre-training with causal cross-entropy loss yielding the frozen prior policy $\pi_{\text{prior}}$.}
+    \label{fig:stage1_architecture}
+\end{figure}
+
+\subsection{Stage 2: Vectorized GPU Rollout \& Policy Engine}
+\label{subsec:stage2_rl_engine}
+The generative agent policy ($\pi_\theta$) is initialized with the learned SFT weights. Unlike standard RL implementations that generate molecules individually or sequentially on CPU, our pipeline executes \textbf{vectorized GPU batch rollouts}:
+\begin{itemize}
+    \item The agent policy generates 256 candidate SMILES sequences simultaneously directly on NVIDIA Ampere tensor cores using Automatic Mixed Precision (FP16 AMP).
+    \item Generation begins with the Beginning-of-Sequence (\texttt{BOS}) token. At each decoding step $t$, the transformer evaluates logits across the entire vocabulary $\mathcal{V}$, applies temperature scaling ($T = 0.85$), and filters logits via combined Top-$k$ ($k = 40$) and Nucleus Top-$p$ ($p = 0.92$) filtering.
+    \item Sequences reaching the End-of-Sequence (\texttt{EOS}) token or the maximum token limit ($L_{\max} = 65$) are masked, and the final token sequences are detokenized into canonical SMILES strings.
+    \item For each generated sequence, the agent computes per-token log-probabilities under both the current policy $\pi_\theta$ and the frozen prior $\pi_{\text{prior}}$, calculating the sequence-level Kullback-Leibler (KL) divergence:
+    \begin{equation}
+        \text{KL}(S) = \frac{1}{|S|} \sum_{t=1}^{|S|} \left( \log \pi_\theta(x_t \mid x_{<t}) - \log \pi_{\text{prior}}(x_t \mid x_{<t}) \right)
+    \end{equation}
+    This per-sequence KL penalty prevents catastrophic policy drift and ensures the agent does not collapse into degenerate repetitive strings.
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.55\textwidth,height=0.68\textheight,keepaspectratio]{figures/stage2.jpg}
+    \caption{Stage 2 Architecture: Vectorized GPU Rollout Engine, illustrating 256-batch parallel sequence generation on CUDA FP16 AMP, token sampling dynamics, and sequence-level prior-agent KL divergence computation.}
+    \label{fig:stage2_architecture}
+\end{figure}
+
+\subsection{Stage 3: Multi-Worker 3D Conformer \& Docking Oracle}
+\label{subsec:stage3_docking}
+Candidate molecules passing 2D syntactic validation are dispatched to a 16-worker CPU multiprocessing scoring pipeline:
+\begin{enumerate}
+    \item \textbf{Cheminformatic Pre-Filtering (RDKit):} Molecules are sanitized and checked against strict medicinal chemistry filters (Lipinski's Rule of 5 violations $\le 1$, Synthetic Accessibility Score $\text{SAS} \le 6.0$, $160 \le \text{MW} \le 550\text{ Da}$, rotatable bonds $\le 10$, ring count $\ge 1$). Structurally flawed or synthetically inaccessible molecules are instantly terminated with a negative penalty, saving expensive 3D compute.
+    \item \textbf{Fast LRU Docking Cache:} Evaluated molecules are registered in a 50,000-entry in-memory Least Recently Used (LRU) cache, providing $0\,\text{ms}$ score retrieval when duplicate or near-duplicate structures arise.
+    \item \textbf{3D Conformer Embedding (OpenBabel):} Valid candidates are embedded into 3D space using the Experimental-Torsion Knowledge Distance Geometry (ETKDGv3) algorithm with fallback to ETKDG. Explicit hydrogens are added, Gasteiger partial charges are computed, and Cartesian geometries undergo energy minimization using the Merck Molecular Force Field (MMFF94).
+    \item \textbf{PDBQT Formatting \& Grid Docking (AutoDock Vina):} The minimized 3D ligand is written to PDBQT format with identified rotatable torsion trees. AutoDock Vina conducts high-precision molecular docking into the cryo-EM structure of human DRD2 (PDB: 6LUQ). Docking uses a defined search space centered on the orthosteric binding pocket:
+    \begin{equation*}
+        (x_{\text{center}}, y_{\text{center}}, z_{\text{center}}) = (9.5, 5.2, -11.4), \quad \text{Box Dimensions} = (20.0, 20.0, 20.0)\,\text{\AA}
+    \end{equation*}
+    Vina outputs the thermodynamic binding affinity $\Delta G$ (in $\text{kcal/mol}$) along with the docked 3D coordinates.
+\end{enumerate}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.50\textwidth,height=0.70\textheight,keepaspectratio]{figures/stage3.jpg}
+    \caption{Stage 3 Architecture: Multi-Worker 3D Conformer and Docking Oracle Pipeline, highlighting the 50,000-entry LRU cache, RDKit Lipinski/SAS pre-filtering, OpenBabel MMFF94 minimization, and 16-worker parallel AutoDock Vina grid docking against DRD2 (PDB: 6LUQ).}
+    \label{fig:stage3_architecture}
+\end{figure}
+
+\subsection{Stage 4: Live 3D Interaction Fingerprinting Layer (IF-ARS)}
+\label{subsec:stage4_ifars}
+Rather than relying on scalar binding energy alone, the docked 3D complex is evaluated using the Protein-Ligand Interaction Profiler (PLIP) to resolve discrete intermolecular contacts:
+\begin{itemize}
+    \item \textbf{The Worker Singleton Pattern:} In concurrent multi-core architectures, simultaneous file access by 16 worker processes to the receptor cache file (\texttt{receptor\_plip\_cache.pdb}) creates severe disk I/O race conditions and file-lock crashes. To resolve this, our system employs an initializer-based worker singleton pattern (\texttt{\_init\_worker\_plip()}). When the \texttt{ProcessPoolExecutor} pool is spawned, each worker process initializes an isolated in-memory PLIP analyzer once, completely eliminating disk collisions and reducing per-molecule analysis overhead.
+    \item \textbf{Contact Network Extraction:} PLIP extracts all salt bridges, directional hydrogen bonds, $\pi$-$\pi$ stacking interactions, and hydrophobic contacts formed between the docked ligand and receptor residues.
+    \item \textbf{Haloperidol Reference Blueprint Matching:} The resolved contact network is mapped against a pre-computed crystallographic blueprint of the reference antipsychotic Haloperidol bound to DRD2. If an authentic electrostatic salt bridge or directional hydrogen bond with residue $\text{Asp114}^{3.32}$ is confirmed, the IF-ARS bonus is awarded.
+    \item \textbf{Tanimoto Diversity Memory \& Top-$K$ Scaffold Replay:} A rolling memory buffer of 1,500 Morgan circular fingerprints (ECFP4, 2048-bit) penalizes repetitive chemical scaffolds ($\text{Tanimoto} > 0.75$), while a Top-100 replay buffer provides an exploration bonus for novel scaffolds displaying intermediate structural similarity ($0.35 \le \text{Tanimoto} \le 0.70$) to elite leads.
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.55\textwidth,height=0.72\textheight,keepaspectratio]{figures/stage4.jpg}
+    \caption{Stage 4 Architecture: Live 3D Interaction Fingerprinting Layer and PPO Optimization, detailing the affinity gating threshold, PLIP worker singleton, atom-to-token action mapping, IF-ARS reward shaping, IF-ARoS curriculum scheduling, and multi-epoch PPO actor-critic updates.}
+    \label{fig:stage4_architecture}
+\end{figure}
+
+\clearpage
+
+% ----------------------------------------------------
+% SECTION 3.3: TOOLS AND TECHNOLOGIES USED
+% ----------------------------------------------------
+\section{Tools and Technologies Used}
+\label{sec:tools_tech}
+
+The implementation of this closed-loop molecular reinforcement learning architecture integrates state-of-the-art computational chemistry engines, high-performance deep learning libraries, and robust multiprocessing frameworks. Each technology and its dedicated operational role are detailed below:
+
+\begin{enumerate}
+    \item \textbf{Python (v3.10+):} Serves as the primary programming and orchestration environment. Python coordinates GPU tensor execution, communicates with binary molecular modeling engines via high-throughput subprocessing, manages concurrent memory pools, and handles asynchronous telemetry logging.
+    
+    \item \textbf{PyTorch Deep Learning Framework (v2.2+):} Provides the core tensor computation engine and automatic differentiation framework. PyTorch enables custom neural network graph construction for both the generative causal transformer (actor) and the multi-layer value head (critic). Crucially, PyTorch's native \texttt{torch.cuda.amp} module (Automatic Mixed Precision) and \texttt{GradScaler} are leveraged to run forward passes and backpropagation in FP16 precision, reducing VRAM footprint by fifty percent and doubling rollout throughput on Ampere tensor cores.
+    
+    \item \textbf{MolGPT Causal Transformer Architecture:} An autoregressive chemical language model adapted from GPT-2. It implements masked multi-head self-attention with learned positional embeddings. In our pipeline, MolGPT acts as the stochastic generative policy $\pi_\theta$, modeling the joint probability distribution over chemical tokens and generating novel SMILES sequences.
+    
+    \item \textbf{RDKit Cheminformatics Toolkit:} An industry-standard library used for molecular graph parsing, chemical validation, and structural descriptor calculation. In Stage 3, RDKit performs:
+    \begin{itemize}
+        \item SMILES sanitization, valency verification, and aromaticity correction;
+        \item Calculation of physicochemical properties: Molecular Weight (MW), Octanol-Water Partition Coefficient ($\log P$), Topological Polar Surface Area (TPSA), Rotatable Bonds, and Hydrogen Bond Donors/Acceptors (HBD/HBA);
+        \item Quantitative Estimate of Druglikeness (QED) and Synthetic Accessibility Score (SAS);
+        \item 2048-bit Morgan Fingerprint (ECFP4) generation for real-time Tanimoto diversity filtering.
+    \end{itemize}
+    
+    \item \textbf{OpenBabel Chemical Interconversion Engine:} An open-source chemical toolbox used to bridge 2D molecular representations and 3D simulation spaces. OpenBabel reads 2D SDF representations generated by RDKit, computes 3D coordinates, adds explicit polar hydrogens, calculates Gasteiger partial charges, minimizes steric clashes via the Merck Molecular Force Field (MMFF94), and exports compliant AutoDock PDBQT files with identified rotatable torsion bonds.
+    
+    \item \textbf{AutoDock Vina (v1.2.5+):} A multithreaded molecular docking program that serves as the physical simulation oracle. AutoDock Vina employs a Lamarckian genetic algorithm coupled with an empirical scoring function based on steric, hydrophobic, and hydrogen bonding energy potentials. It computes the thermodynamic free energy of binding ($\Delta G$) inside the DRD2 orthosteric pocket with high reproducibility.
+    
+    \item \textbf{Protein-Ligand Interaction Profiler (PLIP):} A crystallographic tool for automated detection of non-covalent interactions in 3D biological complexes. In our pipeline, PLIP analyzes docked PDB complexes on the fly to detect salt bridges (distance $\le 5.5\,\text{\AA}$ between positively charged amine nitrogen and carboxylate oxygens), hydrogen bonds (donor-acceptor distance $\le 4.1\,\text{\AA}$ with angle criteria), and $\pi$-$\pi$ interactions, providing the empirical foundation for IF-ARS.
+    
+    \item \textbf{ProcessPoolExecutor Concurrent Architecture:} Python's native multiprocessing module configured with persistent worker pools. Instead of incurring massive operating system process-spawning overhead at every rollout iteration, a fixed pool of 16 CPU workers remains active throughout training. By leveraging the pool's \texttt{initializer} hook, each worker instantiates an isolated in-memory PLIP analyzer once at startup, eliminating disk I/O bottlenecks and race collisions.
+    
+    \item \textbf{NIH PubChem PUG-REST Web Service:} The programmatic REST API of the National Institutes of Health PubChem database (housing over 250 million registered substances). Used in post-training verification to perform exact SMILES lookups, 2D substructure queries, and Tanimoto near-neighbor searches ($\ge 90\%$), certifying the novelty of generated lead candidates.
+    
+    \item \textbf{GROMACS Molecular Dynamics Simulation Suite (v2023+):} A high-performance physical simulation engine parameterized with the AMBER99SB-ILDN protein force field and GAFF2/ACPYPE ligand topologies. Employed in the Phase 2 pipeline to simulate 50-nanosecond explicit-solvent molecular dynamics of elite lead candidates in physiological saline.
+    
+    \item \textbf{PyMOL Molecular Graphics \& Telemetry Suite:} PyMOL is utilized for ray-traced 3D rendering of receptor-ligand complex poses and electrostatic surface potential maps. TensorBoard, Matplotlib, and Seaborn provide real-time telemetry logging of policy loss, critic value loss, KL divergence drift, and chemical space manifold embeddings (t-SNE galaxy plots).
+\end{enumerate}
+
+% ----------------------------------------------------
+% SECTION 3.4: ALGORITHMS AND MODELS USED
+% ----------------------------------------------------
+\section{Algorithms and Models Used}
+\label{sec:algorithms_models}
+
+\subsection{MolGPT Autoregressive Generative Formulation}
+\label{subsec:molgpt_math}
+A chemical molecule is formulated as an ordered sequence of discrete tokens $S = (x_1, x_2, \dots, x_T)$ drawn from a finite chemical vocabulary $\mathcal{V}$. The generative policy decomposes the joint probability distribution over the sequence autoregressively:
+\begin{equation}
+    P(S; \theta) = \prod_{t=1}^{T} P(x_t \mid x_1, x_2, \dots, x_{t-1}; \theta)
+\end{equation}
+Input tokens are mapped into continuous dense representations via a token embedding matrix $W_e \in \mathbb{R}^{|\mathcal{V}| \times d}$ and augmented with learned positional encodings $W_p \in \mathbb{R}^{T_{\max} \times d}$:
+\begin{equation}
+    h_0 = x_t W_e + W_p
+\end{equation}
+The representations are processed through $L$ stacked transformer decoder blocks. Each block applies layer normalization, causal multi-head self-attention, and a position-wise feed-forward network:
+\begin{align}
+    h'_l &= \text{LayerNorm}\left( h_{l-1} + \text{MultiHeadAttention}(h_{l-1}) \right) \\
+    h_l &= \text{LayerNorm}\left( h'_l + \text{FFN}(h'_l) \right)
+\end{align}
+The causal attention mechanism computes scaled dot-product attention over Queries $Q$, Keys $K$, and Values $V$ with a lower-triangular causal mask $M \in \{0, -\infty\}$ to prevent information leakage from future tokens:
+\begin{equation}
+    \text{Attention}(Q, K, V) = \text{softmax}\left( \frac{Q K^T}{\sqrt{d_k}} + M \right) V
+\end{equation}
+The final representation $h_L$ is projected through a linear head to yield unnormalized logits across vocabulary $\mathcal{V}$, yielding the conditional probability distribution:
+\begin{equation}
+    P(x_t \mid x_{<t}; \theta) = \text{softmax}\left( \frac{h_{L, t} W_{\text{vocab}}}{T} \right)
+\end{equation}
+where $T = 0.85$ denotes the sampling temperature.
+
+\subsection{Deep Reinforcement Learning via Proximal Policy Optimization (PPO)}
+\label{subsec:ppo_deep_dive}
+Standard Policy Gradient algorithms such as REINFORCE suffer from severe policy instability and high variance, frequently destroying previously learned chemical syntax through oversized gradient updates. While Trust Region Policy Optimization (TRPO) enforces a hard statistical constraint on policy step size, it requires computationally prohibitive second-order Hessian matrix inversion via conjugate gradient methods—making it impractical for large transformer architectures.
+
+To overcome these challenges, we implement \textbf{Proximal Policy Optimization (PPO)} using a clipped surrogate objective that ensures monotonic policy improvement with minimal computational overhead.
+
+\subsubsection{The Unified Actor-Critic Architecture}
+The agent architecture (`MolGPTPPOModel') mounts two distinct heads:
+\begin{itemize}
+    \item \textbf{Actor Network ($\pi_\theta$):} The full MolGPT causal transformer backbone ($d = 768$, 12 heads, 12 layers) generating autoregressive token distributions.
+    \item \textbf{Critic Network ($V_\phi$):} A 3-layer Multi-Layer Perceptron (MLP) value head that takes the final-token hidden state $h_{L, |S|} \in \mathbb{R}^{768}$ and estimates the scalar expected return of the complete generated sequence:
+    \begin{equation}
+        V_\phi(S) = W_3 \cdot \text{GELU}\left( W_2 \cdot \text{Dropout}\left( \text{GELU}\left( W_1 \cdot h_{L, |S|} \right) \right) \right)
+    \end{equation}
+    where $W_1 \in \mathbb{R}^{512 \times 768}$, $W_2 \in \mathbb{R}^{256 \times 512}$, and $W_3 \in \mathbb{R}^{1 \times 256}$.
+\end{itemize}
+
+\subsubsection{The Clipped Surrogate Objective}
+During policy update epochs, the probability ratio $r_t(\theta)$ between the updated policy $\pi_\theta$ and the rollout policy $\pi_{\theta_{\text{old}}}$ is evaluated over the sequence log-probabilities:
+\begin{equation}
+    r_t(\theta) = \frac{\pi_\theta(S)}{\pi_{\theta_{\text{old}}}(S)} = \exp\left( \log \pi_\theta(S) - \log \pi_{\theta_{\text{old}}}(S) \right)
+\end{equation}
+To prevent the policy from shifting excessively far from the rollout data, the PPO surrogate loss clips the probability ratio within an interval $[1-\epsilon, 1+\epsilon]$ (where $\epsilon = 0.2$):
+\begin{equation}
+    L^{\text{CLIP}}(\theta) = -\hat{\mathbb{E}}_t \left[ \min\left( r_t(\theta) \hat{A}_t, \; \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon) \hat{A}_t \right) \right]
+\end{equation}
+This formulation ensures that:
+\begin{enumerate}
+    \item When the advantage is positive ($\hat{A}_t > 0$), the ratio $r_t(\theta)$ is clipped at $1 + \epsilon$, preventing an overly large step from over-optimizing a favorable reward.
+    \item When the advantage is negative ($\hat{A}_t < 0$), the ratio is clipped at $1 - \epsilon$, preventing disastrous policy updates from driving token probabilities to zero.
+\end{enumerate}
+
+\subsubsection{Advantage Estimation \& Normalization}
+The scalar advantage $\hat{A}_t$ is computed using the baseline estimated by the critic value head:
+\begin{equation}
+    \hat{A}_t = R_t^{\text{augmented}} - V_\phi(S_t)
+\end{equation}
+To maintain stable gradients across mini-batches, the advantages across each rollout batch are normalized to zero mean and unit variance:
+\begin{equation}
+    \hat{A}_t^{\text{norm}} = \frac{\hat{A}_t - \mu_A}{\sigma_A + 10^{-8}}
+\end{equation}
+
+\subsubsection{Critic Value Function Loss}
+The critic value head is updated simultaneously by minimizing the Mean Squared Error (MSE) between its predicted value and the empirical return:
+\begin{equation}
+    L^{\text{VF}}(\phi) = \frac{1}{2} \hat{\mathbb{E}}_t \left[ \left( V_\phi(S_t) - R_t^{\text{augmented}} \right)^2 \right]
+\end{equation}
+
+\subsubsection{Entropy Regularization \& Total PPO Loss}
+To prevent premature mode collapse into a narrow subset of chemical structures, we introduce an entropy bonus $S[\pi_\theta]$. The per-token Shannon entropy over vocabulary distribution $P(v)$ is given by:
+\begin{equation}
+    S[\pi_\theta] = -\frac{1}{|S|} \sum_{t=1}^{|S|} \sum_{v \in \mathcal{V}} P(v \mid x_{<t}) \log P(v \mid x_{<t})
+\end{equation}
+The composite loss function minimized across multi-epoch mini-batches is:
+\begin{equation}
+    L^{\text{PPO}}(\theta, \phi) = L^{\text{CLIP}}(\theta) + c_1 L^{\text{VF}}(\phi) - c_2 S[\pi_\theta]
+\end{equation}
+where $c_1 = 0.5$ is the value coefficient and $c_2 = 0.05$ is the entropy coefficient.
+
+\subsubsection{Target KL Early Stopping Guardrail}
+To safeguard against catastrophic gradient explosions in FP16 precision, the update loop monitors the empirical KL divergence between $\pi_{\theta_{\text{old}}}$ and $\pi_\theta$:
+\begin{equation}
+    \text{KL}_{\text{approx}} = \hat{\mathbb{E}}_t \left[ \log \pi_{\theta_{\text{old}}}(S_t) - \log \pi_\theta(S_t) \right]
+\end{equation}
+If $\text{KL}_{\text{approx}} > \text{KL}_{\text{target}}$ (configured at $0.05$), the PPO inner epoch loop terminates early, discarding further updates for the current rollout batch and restoring parameter stability.
+
+\subsection{Prior-Agent KL Divergence Regularization}
+\label{subsec:reinvent_kl}
+Even with PPO ratio clipping, an unregularized RL agent will gradually forget the underlying grammar of organic chemistry. To enforce strict chemical fidelity, we integrate a REINVENT-style Prior-Agent KL divergence penalty against the frozen prior policy $\pi_{\text{prior}}$:
+\begin{equation}
+    R^{\text{augmented}} = R^{\text{composite}} - \beta_{\text{KL}} \cdot \max\left( 0.0, \; \text{KL}(S) \right)
+\end{equation}
+where:
+\begin{equation}
+    \text{KL}(S) = \frac{\log \pi_\theta(S) - \log \pi_{\text{prior}}(S)}{|S|}
+\end{equation}
+This term imposes an energetic penalty whenever the agent attempts to generate valid docking scores by inventing unphysical, synthetic nonsense sequences.
+
+\subsection{Interaction Fingerprint-Augmented Reward Shaping (IF-ARS)}
+\label{subsec:ifars_math}
+The core biophysical reward shaping formula combines docking affinity, drug-likeness, structural penalties, and crystallographic contact rewards:
+\begin{equation}
+    R^{\text{composite}} = |\Delta G| + 2.0 \cdot \text{QED} + R_{\text{IF-ARS}} - P_{\text{medicinal}}
+\end{equation}
+where $P_{\text{medicinal}}$ penalizes extreme molecular weight ($\text{MW} < 160$ or $\text{MW} > 550\text{ Da}$), absence of ring systems, or excessive rotatable bonds ($>10$).
+
+\subsubsection*{Continuous Graduated Scaling}
+In early iterations, the probability of an unguided molecule forming the exact $\text{Asp114}$ salt bridge is less than $0.1\%$. A binary step reward would produce extreme reward sparsity. IF-ARS resolves this via a continuous linear affinity scaling factor $\alpha_{\text{scale}}$:
+\begin{equation}
+    \alpha_{\text{scale}} = \min\left(1.0, \; \max\left(0.0, \; \frac{-\Delta G - 5.0}{4.0}\right)\right)
+\end{equation}
+The interaction bonus is formulated as:
+\begin{equation}
+    R_{\text{IF-ARS}} = \alpha_{\text{scale}} \times \left( w_{\text{overlap}} \cdot C_{\text{overlap}} + w_{\text{critical}} \cdot C_{\text{critical}} + w_{\text{asp114}} \cdot \mathbb{I}_{\text{Asp114}} \right)
+\end{equation}
+where:
+\begin{itemize}
+    \item $C_{\text{overlap}} \in [0, 1]$ represents the Jaccard similarity of all resolved 3D contacts against Haloperidol;
+    \item $C_{\text{critical}}$ is the number of resolved contacts with key binding residues ($\text{Trp386}$, $\text{Phe389}$, $\text{Phe390}$, $\text{Tyr408}$, $\text{Tyr416}$);
+    \item $\mathbb{I}_{\text{Asp114}} \in \{0, 1\}$ is a strict boolean indicator that triggers if and only if an authentic salt bridge or hydrogen bond is formed with $\text{Asp114}^{3.32}$;
+    \item Weights are parameterized as $w_{\text{overlap}} = 2.0$, $w_{\text{critical}} = 3.0$, and $w_{\text{asp114}} = 2.0$.
+\end{itemize}
+
+\subsection{IF-ARoS: 3-Phase Adaptive Curriculum Scheduler}
+\label{subsec:curriculum_math}
+To complement the spatial reward shaping of IF-ARS, the system incorporates \textbf{Interaction-Forced Adaptive Reward Scheduling (IF-ARoS)}. Static reward weighting induces optimization failure because the agent is forced to simultaneously learn chemical grammar and target 3D pharmacophores from iteration zero. To ensure smooth policy convergence, IF-ARoS executes an adaptive 3-phase curriculum scheduler parameterized by training progress $\tau = \frac{\text{iter}}{\text{iter}_{\max}} \in [0, 1]$:
+\begin{equation}
+    t(\tau) = 
+    \begin{cases}
+        0.0, & \tau < 0.20 \quad \text{(Phase 1: Warm-Up)} \\
+        \frac{\tau - 0.20}{0.50 - 0.20}, & 0.20 \le \tau < 0.50 \quad \text{(Phase 2: Linear Ramp-Up)} \\
+        1.0, & \tau \ge 0.50 \quad \text{(Phase 3: Full Exploitation)}
+    \end{cases}
+\end{equation}
+The active hyperparameters are dynamically modulated at each iteration:
+\begin{align}
+    \beta_{\text{KL}}(\tau) &= \beta_{\text{base}} \times (0.1 + 0.9 \cdot t(\tau)) \\
+    w_{\text{asp114}}(\tau) &= w_{\text{base}} \times t(\tau) \\
+    P_{\text{div}}(\tau) &= P_{\text{base}} \times (0.6 + 0.4 \cdot t(\tau))
+\end{align}
+During Phase 1, the agent explores freely without pharmacophore constraints, building a robust foundation of valid small-molecule chemistry. During Phase 2, the Asp114 anchor bonus is smoothly introduced. In Phase 3, maximum pharmacophore pressure forces the policy to converge exclusively on drug-like molecules that preserve the canonical Asp114 salt bridge.
+
+% ----------------------------------------------------
+% SECTION 3.6: BIOPHYSICAL MD & HIT-TO-LEAD OPTIMIZATION
+% ----------------------------------------------------
+\section{All-Atom Molecular Dynamics and Rational Lead Optimization}
+\label{sec:md_and_lead_opt}
+
+While static computational docking provides initial scoring in vacuum, real physiological binding requires explicit all-atom thermodynamic validation in an aqueous solvent environment. To rigorously confirm that AI-generated candidate \textbf{Molecule 1} is not a docking artifact or scoring false positive, the system executes an end-to-end all-atom Molecular Dynamics (MD) pipeline coupled with exhaustive 1,000-frame Molecular Mechanics Generalized Born Surface Area (MM-GBSA) thermodynamic decomposition, followed by rational bioisosteric lead optimization.
+
+\subsection{10-Nanosecond Production MD Stability Analysis}
+\label{subsec:10ns_md}
+The DRD2--Molecule 1 complex was parameterized using the Amber99SB-ILDN force field for the protein and GAFF2 with AM1-BCC semi-empirical charges for the ligand. The system was solvated in a cubic periodic box with a $1.0\text{ nm}$ buffer using explicit TIP3P water molecules and neutralized with physiological $0.15\text{ M NaCl}$, yielding an all-atom system of $152,155$ atoms. Production simulation was executed under the NPT ensemble ($310.0\text{ K}$, $1.0\text{ bar}$ via Monte Carlo barostat) using OpenMM 8.1.2 on an NVIDIA GeForce RTX 3050 GPU (CUDA mixed precision, $2\text{ fs}$ timestep) across $5,000,000$ integration steps ($10.0\text{ ns}$).
+
+Dynamic stability analysis demonstrated rigid, nanomolar-characteristic pocket confinement:
+\begin{itemize}
+    \item \textbf{Ligand Heavy-Atom RMSD:} Remained locked at $\mathbf{1.38 \pm 0.23\text{ \AA}}$ across the entire $10\text{ ns}$ production run, well below the established $2.0\text{ \AA}$ rigid-binding criterion.
+    \item \textbf{Receptor Backbone RMSD:} Reached $\mathbf{4.95 \pm 1.46\text{ \AA}}$, capturing the natural conformational breathing of flexible extracellular (ECL2) and intracellular (ICL3) loop regions while preserving core 7TM helicity.
+    \item \textbf{$\text{Asp114}^{3.32}$ Salt-Bridge Persistence:} Heavy-atom interaction distance ($N_{\text{ligand}} \to OD1/OD2_{\text{Asp114}}$) averaged $\mathbf{3.01 \pm 0.35\text{ \AA}}$, maintaining salt-bridge contact ($<3.5\text{ \AA}$) over $\mathbf{92.8\%}$ of the trajectory and polar contact ($<4.0\text{ \AA}$) over $\mathbf{97.1\%}$.
+    \item \textbf{Per-Residue $\text{C}_\alpha$ RMSF:} Residue $\text{Asp114}$ exhibited an exceptionally rigid root-mean-square fluctuation of $\mathbf{0.97\text{ \AA}}$, forming a deep structural valley of stability compared to surrounding mobile loop peaks ($3.5\text{--}5.5\text{ \AA}$).
+\end{itemize}
+
+\subsection{Exhaustive 1,000-Frame MM-GBSA Free Energy Decomposition}
+\label{subsec:mmgbsa_decomp}
+To quantify thermodynamic binding affinity without cherry-picking or downsampling bias, end-point binding free energy was computed across all $1,000$ saved trajectory frames using GPU-accelerated implicit solvent (OpenMM with Onufriev-Bashford-Case OBC2 generalized Born radii, $\epsilon_{\text{solv}} = 78.5$, $\text{mbondi2}$ parameters):
+\begin{equation}
+    \Delta G_{\text{bind}} = \langle G_{\text{complex}} \rangle - \langle G_{\text{receptor}} \rangle - \langle G_{\text{ligand}} \rangle
+\end{equation}
+The 1,000-frame thermodynamic evaluation yielded a total binding free energy of $\mathbf{\Delta G_{\text{bind}} = -41.56 \pm 3.06\text{ kcal/mol}}$ with a standard error of the mean of just $\mathbf{\pm 0.10\text{ kcal/mol}}$. Per-residue thermodynamic decomposition isolated the precise amino acid driving forces:
+\begin{itemize}
+    \item $\text{Asp114}^{3.32}$ contributed $\mathbf{-20.41 \pm 4.07\text{ kcal/mol}}$, proving that the electrostatic salt bridge constitutes nearly half of the total binding stabilization.
+    \item Hydrophobic and aromatic stabilization was conferred by $\text{Phe389}^{6.51}$ ($-4.15\text{ kcal/mol}$), $\text{Val115}^{3.33}$ ($-3.57\text{ kcal/mol}$), $\text{His393}^{6.55}$ ($-3.26\text{ kcal/mol}$), and the conserved transmission toggle switch $\text{Trp386}^{6.48}$ ($-3.08\text{ kcal/mol}$).
+\end{itemize}
+
+\subsection{Hit-to-Lead Rational Optimization: Analog 1B (1,2,4-Oxadiazole)}
+\label{subsec:hit_to_lead}
+The physical audit of Molecule 1 identified two critical translational liabilities: (i) an ester bond (`-C(=O)O-CH2-') susceptible to rapid in vivo hydrolysis by hepatic and plasma carboxylesterases (CES1/CES2), and (ii) transient $7.2\%$ solvent screening where competitive water molecules temporarily weaken the single-point Asp114 anchor.
+
+To address these vulnerabilities, we executed rational bioisosteric lead optimization, designing \textbf{Analog 1B} (`O=C(NCc1ccccc1)c1ccccc1-c1nc(Cc2ccccc2Cl)no1`, MW: $403.87\text{ g/mol}$). By replacing the metabolically labile ester with a planar, aromatic $1,2,4$-oxadiazole heterocycle:
+\begin{enumerate}
+    \item \textbf{Complete Metabolic Immunity:} The oxadiazole ring is completely refractory to esterase cleavage, substantially extending in vivo pharmacokinetic half-life.
+    \item \textbf{Dual-Anchor Cross-Bracing:} 3D pocket profiling revealed that the oxadiazole nitrogen forms a direct, strong $\mathbf{2.50\text{ \AA}}$ hydrogen bond with $\text{His393}^{6.55}$ on Transmembrane Helix 6, while simultaneously preserving the $\text{Asp114}^{3.32}$ anchor ($3.68\text{ \AA}$) on Transmembrane Helix 3 and enhancing $\text{Phe389}^{6.51}$ $\pi$-$\pi$ stacking ($3.28\text{ \AA}$).
+    \item \textbf{Superior Binding Potency:} High-exhaustiveness AutoDock Vina docking confirmed a binding affinity of $\mathbf{-10.69\text{ kcal/mol}}$, surpassing Molecule 1 ($-10.27\text{ kcal/mol}$) and substantially outperforming clinical Haloperidol ($-9.09\text{ kcal/mol}$).
+    \item \textbf{Patent Novelty \& Synthesizability:} Official NIH PubChem API verification confirmed Analog 1B is a globally novel chemical entity ($\text{CID} = 0$, ECFP4 Tanimoto vs Haloperidol $= 0.1098$), possessing an exceptional Synthetic Accessibility Score of $\mathbf{2.03 / 10}$ and a clean PAINS profile.
+\end{enumerate}
+

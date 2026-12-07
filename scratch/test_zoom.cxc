@@ -1,0 +1,39 @@
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/dry_complex.pdb"
+open "c:/Users/devan/OneDrive/Desktop/final project/md_simulation_10ns/trajectory_dry_aligned.dcd"
+set bgColor white
+lighting soft
+graphics silhouettes true width 1 color #333333
+hide atoms
+show protein ribbon
+color protein #90CAF9
+transparency protein 35 ribbon
+
+# Pocket residues within 4.2 Angstroms of ligand:
+show :UNL < 4.2 & protein atoms
+style :UNL < 4.2 & protein stick
+color :UNL < 4.2 & protein byhetero
+color (:UNL < 4.2 & protein) & C #CFD8DC
+size :UNL < 4.2 & protein stickRadius 0.18
+
+# Molecule 1 (Ligand):
+show :UNL atoms
+style :UNL stick
+color :UNL byhetero
+color :UNL & C #FF6F00
+size :UNL stickRadius 0.35
+
+# Highlight Asp114:
+show :114 atoms
+style :114 stick
+color :114 byhetero
+color :114 & C #E53935
+size :114 stickRadius 0.3
+label :114 text "Asp114 (Ionic Lock)" height 1.1 color #B71C1C offset 0,1.3,0
+
+view :UNL | :114
+zoom 1.35
+turn y 15
+turn x -10
+
+save "c:/Users/devan/OneDrive/Desktop/final project/scratch/single_frame_pocket.png"
+exit

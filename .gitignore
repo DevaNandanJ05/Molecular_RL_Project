@@ -27,3 +27,11 @@ linux_hpc_env/data/temp/
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Molecular Dynamics Large Binary Trajectories & Checkpoints (>100MB GitHub limit)
+*.dcd
+*.chk
+*.xtc
+*.trr
+*.tpr
+md_simulation_10ns/simulation_10ns_movie_200frames.pdb

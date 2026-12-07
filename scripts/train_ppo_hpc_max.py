@@ -34,8 +34,10 @@ Architectural Advancements:
 ===============================================================================
 """
 
+import gc
 import os
 import sys
+import random
 
 # Force UTF-8 encoding on Windows console to prevent cp1252 charmap crashes
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
@@ -60,7 +62,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.cuda.amp import autocast, GradScaler
+from torch.amp import autocast, GradScaler
 from torch.utils.tensorboard import SummaryWriter
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
@@ -130,8 +132,12 @@ def _get_adaptive_weights(iteration: int, total_iterations: int, config: dict) -
     """Returns current adaptive weight values for this iteration."""
     progress = iteration / max(total_iterations, 1)  # 0.0 -> 1.0
 
-    warmup_end  = 0.20  # Phase 1 ends at 20% of total iterations
-    rampup_end  = 0.50  # Phase 2 ends at 50% of total iterations
+    # Fixed iteration thresholds — independent of total_timesteps,
+    # so Phase 2/3 activate correctly for both short and long runs.
+    warmup_end_iter  = 40   # Phase 1 ends after 40 iterations
+    rampup_end_iter  = 120  # Phase 2 ends after 120 iterations
+    warmup_end  = warmup_end_iter  / max(total_iterations, 1)
+    rampup_end  = rampup_end_iter  / max(total_iterations, 1)
 
     if progress < warmup_end:
         # Phase 1: Free exploration — no IF-ARS pressure, reduced KL
@@ -214,10 +220,10 @@ def get_hpc_max_config() -> dict:
 
         # Checkpointing & Telemetry
         "total_timesteps": 500_000,      # ~1,953 rollout iterations — near-convergence for SFT-initialized REINVENT (REINVENT 2.0: 500K-1M recommended)
-        "checkpoint_freq": 25,           # Save model checkpoint every N rollout iterations
+        "checkpoint_freq": 1,            # Save checkpoint every iteration (OOM/crash-safe resume)
         "keep_last_checkpoints": 3,      # Keep latest 3 checkpoints (prevents disk bloat)
-        "checkpoint_dir": os.path.join(PROJECT_ROOT, "checkpoints", "hpc_max_run"),
-        "log_dir": os.path.join(PROJECT_ROOT, "logs", "hpc_max_run"),
+        "checkpoint_dir": os.path.join(PROJECT_ROOT, "checkpoints", "run_december_1st_week"),
+        "log_dir": os.path.join(PROJECT_ROOT, "logs", "run_december_1st_week"),
     }
 
 
@@ -510,7 +516,7 @@ class MolGPTPPOModel(nn.Module):
         finished = torch.zeros(B, dtype=torch.bool, device=self.device)
 
         for _ in range(max_length - 1):
-            with autocast(dtype=torch.float16):
+            with autocast(device_type="cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
                 outputs = self.actor(input_ids=input_ids)
                 next_token_logits = outputs.logits[:, -1, :] / temperature
 
@@ -551,7 +557,7 @@ class MolGPTPPOModel(nn.Module):
             values: [B] sequence value predictions
             entropy: scalar mean token entropy
         """
-        with autocast(dtype=torch.float16):
+        with autocast(device_type="cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
             outputs = self.actor(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
             logits = outputs.logits[:, :-1, :]          # [B, L-1, V]
             targets = input_ids[:, 1:]                   # [B, L-1]
@@ -619,7 +625,7 @@ class FrozenPriorModel:
 
     @torch.no_grad()
     def compute_prior_log_probs(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        with autocast(dtype=torch.float16):
+        with autocast(device_type="cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
             outputs = self.prior(input_ids=input_ids, attention_mask=attention_mask)
             logits = outputs.logits[:, :-1, :]
             targets = input_ids[:, 1:]
@@ -689,13 +695,22 @@ def datetime_now() -> str:
 # MAIN HPC MAX TRAINING PIPELINE
 # ============================================================================
 def train_hpc_max(args):
-    # Enable TF32 for Ampere architecture (RTX 3090 Tensor Cores)
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    # Device selection: honor explicit --cpu flag, otherwise use CUDA if available
+    force_cpu = getattr(args, "cpu", False)
+    if torch.cuda.is_available() and not force_cpu:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        device = torch.device("cuda")
+    else:
+        device = torch.device("cpu")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type != "cuda":
-        print("[WARNING] CUDA is NOT available! Running on CPU fallback (Training will be slow).")
+        print(f"===============================================================================")
+        print(f"  CPU WORKER / CLOUD RL PIPELINE INITIALIZED")
+        print(f"  Device              : CPU (FP32 Fallback)")
+        print(f"  CPU Cores Available : {multiprocessing.cpu_count()}")
+        print(f"  PyTorch Threads     : {torch.get_num_threads()}")
+        print(f"===============================================================================")
     else:
         gpu_name = torch.cuda.get_device_name(0)
         vram_total = torch.cuda.get_device_properties(0).total_memory / (1024**3)
@@ -712,6 +727,22 @@ def train_hpc_max(args):
     if args.timesteps: config["total_timesteps"] = args.timesteps
     if args.workers: config["docking_workers"] = args.workers
     if args.sft_path: config["sft_model_path"] = args.sft_path
+
+    # Set random seeds for scientific reproducibility
+    seed = getattr(args, "seed", 42)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    # Isolate checkpoints and logs per run-name and seed so previous runs are never overwritten
+    run_name = getattr(args, "run_name", None)
+    if run_name:
+        config["checkpoint_dir"] = os.path.join(PROJECT_ROOT, "checkpoints", run_name)
+        config["log_dir"] = os.path.join(PROJECT_ROOT, "logs", run_name)
+    config["checkpoint_dir"] = os.path.join(config["checkpoint_dir"], f"seed_{seed}")
+    config["log_dir"] = os.path.join(config["log_dir"], f"seed_{seed}")
 
     os.makedirs(config["checkpoint_dir"], exist_ok=True)
     os.makedirs(config["log_dir"], exist_ok=True)
@@ -740,24 +771,32 @@ def train_hpc_max(args):
         {"params": model.actor.parameters(), "lr": config["learning_rate"], "weight_decay": 0.01},
         {"params": model.critic.parameters(), "lr": config["critic_lr"], "weight_decay": 0.01}
     ])
-    scaler = GradScaler()
+    scaler = GradScaler("cuda", enabled=(device.type == "cuda"))
 
     # Replay buffer and Docking cache
     chemical_memory = ChemicalMemory(recent_size=1500, topk_size=config["topk_buffer_size"])
     docking_cache = {}  # SMILES -> score dict
 
-    # Resume from checkpoint if specified
+    # Resume from checkpoint if specified or auto-detect latest for this seed
     start_iteration = 0
     total_molecules_evaluated = 0
     best_affinity = 0.0
     best_reward = -float("inf")
 
-    if args.resume and os.path.isfile(args.resume):
-        print(f"[{datetime_now()}] Resuming checkpoint from: {args.resume}")
-        chk = torch.load(args.resume, map_location=device)
+    resume_path = args.resume
+    if not resume_path:
+        existing_checkpoints = sorted(glob.glob(os.path.join(config["checkpoint_dir"], "ppo_hpc_max_iter_*.pt")))
+        if existing_checkpoints:
+            resume_path = existing_checkpoints[-1]
+            print(f"[{datetime_now()}] [AUTO-RESUME] Found existing checkpoint for seed {seed} -> {resume_path}")
+
+    if resume_path and os.path.isfile(resume_path):
+        print(f"[{datetime_now()}] Resuming checkpoint from: {resume_path}")
+        chk = torch.load(resume_path, map_location=device)
         model.load_state_dict(chk["model_state_dict"])
         optimizer.load_state_dict(chk["optimizer_state_dict"])
-        scaler.load_state_dict(chk["scaler_state_dict"])
+        if "scaler_state_dict" in chk and device.type == "cuda":
+            scaler.load_state_dict(chk["scaler_state_dict"])
         start_iteration = chk.get("iteration", 0)
         total_molecules_evaluated = chk.get("total_molecules", 0)
         best_affinity = chk.get("best_affinity", 0.0)
@@ -780,19 +819,22 @@ def train_hpc_max(args):
     print(f"  Parallel CPU Workers: {config['docking_workers']} | Docking Cache Size: {len(docking_cache)}")
     print(f"  KL Regularization beta: {config['prior_kl_beta']} (Tethered to {config['sft_model_path']})\n")
 
-    # Create the worker pool ONCE here and reuse across ALL iterations.
-    # Previously this was created inside the loop, spawning/killing 4 worker
-    # processes and re-running _init_worker_plip 4x every single iteration.
-    # Moving it here means PLIPAnalyzer is built exactly once per worker (4 total).
-    executor = ProcessPoolExecutor(
-        max_workers=config["docking_workers"],
-        initializer=_init_worker_plip,
-        initargs=(
+    # Create the worker pool ONCE here and reuse across iterations.
+    # Worker recycling is supported natively in Python >= 3.11 via max_tasks_per_child.
+    # For Python 3.10 (our Linux Docker base), we recycle the executor every 10 iterations below.
+    executor_kwargs = {
+        "max_workers": config["docking_workers"],
+        "initializer": _init_worker_plip,
+        "initargs": (
             config["receptor_path"],
             config["reference_json"],
             config["obabel_path"],
         ),
-    )
+    }
+    if sys.version_info >= (3, 11):
+        executor_kwargs["max_tasks_per_child"] = 50
+
+    executor = ProcessPoolExecutor(**executor_kwargs)
     print(f"[{datetime_now()}] Worker pool initialized: {config['docking_workers']} persistent CPU workers ready.")
 
     # Training Loop
@@ -1010,7 +1052,7 @@ def train_hpc_max(args):
                 mb_advantages = normalized_advantages[indices]
                 mb_returns = rewards_tensor[indices]
 
-                with autocast(dtype=torch.float16):
+                with autocast(device_type="cuda", enabled=(device.type == "cuda"), dtype=torch.float16):
                     new_log_probs, new_values, entropy = model.evaluate_sequences(mb_input_ids, mb_attention_mask)
 
                     # PPO Clipped Surrogate Loss
@@ -1124,6 +1166,12 @@ def train_hpc_max(args):
                 torch.save(save_payload, best_path)
                 print(f"[{datetime_now()}] [HIGH AFFINITY] New best binding model saved -> {best_path}")
 
+        # Garbage collection & worker pool recycling every iteration
+        # Completely reaps worker processes to guarantee 0 OpenBabel/PLIP memory accumulation
+        gc.collect()
+        executor.shutdown(wait=True)
+        executor = ProcessPoolExecutor(**executor_kwargs)
+
     # Final wrap-up
     # Shut down the persistent worker pool cleanly so all worker processes
     # are properly reaped before the main process exits.
@@ -1166,6 +1214,12 @@ if __name__ == "__main__":
                         help="Path to SFT fine-tuned DRD2 MolGPT model directory")
     parser.add_argument("--resume", type=str, default=None,
                         help="Path to a checkpoint .pt file to resume training from")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random seed for statistical significance (e.g., 42, 123, 2024)")
+    parser.add_argument("--cpu", action="store_true",
+                        help="Force execution on CPU even if CUDA is available")
+    parser.add_argument("--run-name", type=str, default=None,
+                        help="Custom subfolder name under checkpoints/ and logs/ (default: run_december_1st_week)")
 
     args = parser.parse_args()
     train_hpc_max(args)
