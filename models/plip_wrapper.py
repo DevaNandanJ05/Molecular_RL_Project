@@ -164,6 +164,10 @@ def _merge_receptor_ligand_pdb(receptor_pdb: str, ligand_pdb: str, complex_pdb: 
         out.write("END\n")
 
 
+_plip_import_warned = False
+_plip_fail_warn_count = 0
+
+
 def plip_analyze_pose(complex_pdb_path: str) -> dict:
     """
     Run PLIP on a merged receptor-ligand complex PDB file.
@@ -181,6 +185,7 @@ def plip_analyze_pose(complex_pdb_path: str) -> dict:
         Each value is a list of interaction dictionaries.
         Returns an empty interaction dict on any failure.
     """
+    global _plip_import_warned
     # Apply the Windows compatibility patch before importing PLIP
     _apply_plip_windows_patch()
 
@@ -197,7 +202,10 @@ def plip_analyze_pose(complex_pdb_path: str) -> dict:
 
     try:
         from plip.structure.preparation import PDBComplex
-    except ImportError:
+    except Exception as imp_err:
+        if not _plip_import_warned:
+            print(f"[PLIP ERROR pid={os.getpid()}] Failed to import plip: {type(imp_err).__name__}: {imp_err}", flush=True)
+            _plip_import_warned = True
         return empty_result
 
     try:
@@ -495,6 +503,7 @@ class PLIPAnalyzer:
         receptor_pdbqt: str = "data/raw/drd2_clean.pdbqt",
         reference_json: str = "data/reference/haloperidol_fingerprint.json",
         obabel_path: str = None,
+        verbose: bool = True,
     ):
         # Resolve paths relative to project root
         if not os.path.isabs(receptor_pdbqt):
@@ -507,15 +516,27 @@ class PLIPAnalyzer:
         self.temp_dir = os.path.join(PROJECT_ROOT, "data", "temp")
         os.makedirs(self.temp_dir, exist_ok=True)
 
-        # Pre-convert receptor PDBQT to PDB once (cached for all calls)
+        # Pre-convert receptor PDBQT to PDB once (atomic write prevents multi-worker race)
         self._receptor_pdb_cache = os.path.join(
             self.temp_dir, "receptor_plip_cache.pdb"
         )
-        if not os.path.exists(self._receptor_pdb_cache):
-            success = _pdbqt_to_pdb(
-                self.receptor_pdbqt, self._receptor_pdb_cache, self.obabel_path
+        if not os.path.exists(self._receptor_pdb_cache) or os.path.getsize(self._receptor_pdb_cache) == 0:
+            tmp_rec = os.path.join(
+                self.temp_dir, f"receptor_plip_tmp_{os.getpid()}_{uuid.uuid4().hex[:6]}.pdb"
             )
-            if not success:
+            success = _pdbqt_to_pdb(
+                self.receptor_pdbqt, tmp_rec, self.obabel_path
+            )
+            if success:
+                try:
+                    os.replace(tmp_rec, self._receptor_pdb_cache)
+                except OSError:
+                    if os.path.exists(tmp_rec):
+                        try:
+                            os.remove(tmp_rec)
+                        except OSError:
+                            pass
+            else:
                 print(f"[PLIPAnalyzer ERROR] Failed to convert receptor to PDB.")
                 print(f"  Receptor: {self.receptor_pdbqt}")
                 print(f"  OpenBabel: {self.obabel_path}")
@@ -531,9 +552,10 @@ class PLIPAnalyzer:
             self.reference_fingerprint = data.get("fingerprint", {})
             self.critical_residues = data.get("critical_residues", {})
             self.reference_metadata = data.get("metadata", {})
-            print(f"[PLIPAnalyzer] Loaded reference fingerprint: "
-                  f"{len(self.reference_fingerprint)} keys, "
-                  f"{len(self.critical_residues)} critical residues")
+            if verbose:
+                print(f"[PLIPAnalyzer] Loaded reference fingerprint: "
+                      f"{len(self.reference_fingerprint)} keys, "
+                      f"{len(self.critical_residues)} critical residues")
         else:
             print(f"[PLIPAnalyzer WARNING] Reference JSON not found: {reference_json}")
             print(f"  Run scripts/extract_haloperidol_fingerprint.py first!")
@@ -606,10 +628,17 @@ class PLIPAnalyzer:
 
             # Step 1: Convert isolated Mode 1 ligand PDBQT to PDB
             if not _pdbqt_to_pdb(temp_mode1_pdbqt, temp_lig_pdb, self.obabel_path):
+                global _plip_fail_warn_count
+                if _plip_fail_warn_count < 3:
+                    print(f"[PLIP WARNING pid={os.getpid()}] obabel failed converting {docked_pdbqt_path} (obabel={self.obabel_path})", flush=True)
+                    _plip_fail_warn_count += 1
                 return empty_result
 
             # Step 2: Merge receptor (cached PDB) + ligand into complex
-            if not os.path.exists(self._receptor_pdb_cache):
+            if not os.path.exists(self._receptor_pdb_cache) or os.path.getsize(self._receptor_pdb_cache) == 0:
+                if _plip_fail_warn_count < 3:
+                    print(f"[PLIP WARNING pid={os.getpid()}] missing/empty receptor cache: {self._receptor_pdb_cache}", flush=True)
+                    _plip_fail_warn_count += 1
                 return empty_result
             _merge_receptor_ligand_pdb(
                 self._receptor_pdb_cache, temp_lig_pdb, temp_complex_pdb

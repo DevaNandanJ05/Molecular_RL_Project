@@ -103,6 +103,7 @@ def _init_worker_plip(receptor_path: str, ref_json: str, obabel_path: str):
             receptor_pdbqt=receptor_path,
             reference_json=ref_json,
             obabel_path=obabel_path,
+            verbose=False,
         )
     except Exception as e:
         print(f"[PLIP INIT ERROR pid={os.getpid()}] Failed to initialise PLIPAnalyzer: {e}", flush=True)
@@ -189,7 +190,7 @@ def get_hpc_max_config() -> dict:
 
         # PPO Optimization Hyperparameters
         "ppo_epochs": 4,                 # Updates per rollout batch
-        "mini_batch_size": 64,           # Mini-batch size during PPO updates (fits in VRAM with backprop)
+        "mini_batch_size": 32,           # Mini-batch size during PPO updates (fits comfortably in 12 GB VRAM)
         "learning_rate": 5e-6,           # Actor learning rate (Reduced from 2e-5 to lower clip fraction to ~15%)
         "critic_lr": 1e-4,               # Critic (value head) learning rate
         "clip_range": 0.2,               # PPO clipping epsilon
@@ -819,6 +820,17 @@ def train_hpc_max(args):
     print(f"  Parallel CPU Workers: {config['docking_workers']} | Docking Cache Size: {len(docking_cache)}")
     print(f"  KL Regularization beta: {config['prior_kl_beta']} (Tethered to {config['sft_model_path']})\n")
 
+    # Pre-warm PLIPAnalyzer once in the main process before spawning workers.
+    # Ensures receptor_plip_cache.pdb is cleanly built and verifies PLIP import upfront.
+    if config["ifars_enabled"]:
+        _prewarm = PLIPAnalyzer(
+            receptor_pdbqt=config["receptor_path"],
+            reference_json=config["reference_json"],
+            obabel_path=config["obabel_path"],
+            verbose=True,
+        )
+        del _prewarm
+
     # Create the worker pool ONCE here and reuse across iterations.
     # Worker recycling is supported natively in Python >= 3.11 via max_tasks_per_child.
     # For Python 3.10 (our Linux Docker base), we recycle the executor every 10 iterations below.
@@ -869,14 +881,30 @@ def train_hpc_max(args):
         )
         gen_time = time.time() - gen_start
 
-        # Compute old log-probabilities and prior log-probabilities
+        # Compute old log-probabilities and prior log-probabilities in VRAM-safe chunks
+        eval_chunk = 64
+        old_lp_chunks, old_val_chunks, prior_lp_chunks = [], [], []
+        model.actor.eval()
         with torch.no_grad():
-            old_seq_log_probs, old_values, _ = model.evaluate_sequences(input_ids, attention_mask)
-            prior_seq_log_probs = prior.compute_prior_log_probs(input_ids, attention_mask)
+            for c_start in range(0, rollout_size, eval_chunk):
+                c_end = min(c_start + eval_chunk, rollout_size)
+                c_ids = input_ids[c_start:c_end]
+                c_mask = attention_mask[c_start:c_end]
+                c_old_lp, c_old_val, _ = model.evaluate_sequences(c_ids, c_mask)
+                c_prior_lp = prior.compute_prior_log_probs(c_ids, c_mask)
+                old_lp_chunks.append(c_old_lp)
+                old_val_chunks.append(c_old_val)
+                prior_lp_chunks.append(c_prior_lp)
+
+            old_seq_log_probs = torch.cat(old_lp_chunks, dim=0)
+            old_values = torch.cat(old_val_chunks, dim=0)
+            prior_seq_log_probs = torch.cat(prior_lp_chunks, dim=0)
 
             # Per-sequence KL Divergence
             seq_lens = attention_mask[:, 1:].sum(dim=-1).float().clamp(min=1.0)
             kl_div = (old_seq_log_probs - prior_seq_log_probs) / seq_lens
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
         # ====================================================================
         # PHASE 2: PARALLEL CPU SCORING & DOCKING PIPELINE (16 CORES)
@@ -1026,7 +1054,9 @@ def train_hpc_max(args):
             normalized_advantages = (advantages - adv_mean) / adv_std
 
         # Run PPO Mini-batch Epochs
-        model.actor.train()
+        # Keep actor in eval() so GPT-2 dropout stays OFF (matching rollout & frozen prior),
+        # while gradients still flow through actor parameters normally.
+        model.actor.eval()
         model.critic.train()
 
         total_policy_loss = 0.0
@@ -1069,8 +1099,9 @@ def train_hpc_max(args):
                     # Total PPO Loss
                     loss = policy_loss + (config["value_coef"] * value_loss) - (config["entropy_coef"] * entropy)
 
-                # KL divergence guardrail (early stop epoch if policy drifts too quickly)
-                approx_kl = (mb_old_log_probs - new_log_probs).mean().item()
+                # Per-token Schulman KL divergence guardrail (early stop if policy drifts too quickly)
+                mb_seq_lens = mb_attention_mask[:, 1:].sum(dim=-1).float().clamp(min=1.0)
+                approx_kl = (((ratio - 1.0) - log_ratio) / mb_seq_lens).mean().item()
                 if approx_kl > config["target_kl"]:
                     early_stopped = True
                     break
@@ -1129,6 +1160,7 @@ def train_hpc_max(args):
             f"Best Dock: {best_str:>13} | "
             f"ASP114: {asp114_hit_rate:5.1f}% (w={active_ifars_asp114:.1f}) | "
             f"IF-ARS: {mean_ifars_overlap:4.2f} | "
+            f"Upd: {update_count:2d}/{config['ppo_epochs'] * num_minibatches} PLoss: {mean_policy_loss:6.3f} | "
             f"VRAM: {vram_alloc:4.1f}/{vram_peak:4.1f} GB | "
             f"Speed: {mols_per_sec:4.1f} mol/s"
         )
