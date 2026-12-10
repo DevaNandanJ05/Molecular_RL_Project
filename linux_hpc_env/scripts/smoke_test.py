@@ -43,11 +43,13 @@ def run_smoke_test():
 
     # 4. PLIP Wrapper
     try:
+        from plip.structure.preparation import PDBComplex  # noqa: F401
         from models.plip_wrapper import PLIPAnalyzer
         analyzer = PLIPAnalyzer(receptor_pdbqt=receptor, reference_json=ref_json)
-        print(f"[4/6] PLIPAnalyzer initialized successfully. Target ASP114: True")
+        print(f"[4/6] PLIP + PLIPAnalyzer initialized successfully ({len(analyzer.reference_fingerprint)} keys).")
     except Exception as e:
-        print(f"[4/6] PLIPAnalyzer notice: {e}")
+        print(f"[4/6] PLIPAnalyzer FAILED: {e}")
+        sys.exit(1)
 
     # 5. SFT Model Loading
     sft_path = os.path.join(PROJECT_ROOT, "checkpoints", "molgpt_drd2_sft", "best_model")

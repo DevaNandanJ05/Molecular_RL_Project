@@ -28,10 +28,10 @@ docker build -f Dockerfile.gpu -t mol-rl:gpu .
 ### Step 2: Run Training with Full GPU + 16 CPU Workers
 ```bash
 docker run --gpus all --rm \
-  -v $(pwd)/checkpoints:/app/checkpoints/hpc_max_run \
-  -v $(pwd)/logs:/app/logs/hpc_max_run \
+  -v $(pwd)/checkpoints:/app/checkpoints/run_december_1st_week \
+  -v $(pwd)/logs:/app/logs/run_december_1st_week \
   mol-rl:gpu \
-  --timesteps 50000 --batch-size 256 --workers 16
+  --timesteps 500000 --batch-size 256 --workers 16
 ```
 
 - **GPU:** Handles MolGPT batch autoregressive token generation & PPO surrogate optimization in FP16/TF32.
@@ -50,10 +50,10 @@ apptainer build mol-rl-gpu.sif docker-daemon:mol-rl:gpu
 
 # Run with GPU support inside a SLURM script
 apptainer run --nv \
-  --bind $(pwd)/checkpoints:/app/checkpoints/hpc_max_run \
-  --bind $(pwd)/logs:/app/logs/hpc_max_run \
+  --bind $(pwd)/checkpoints:/app/checkpoints/run_december_1st_week \
+  --bind $(pwd)/logs:/app/logs/run_december_1st_week \
   mol-rl-gpu.sif \
-  --timesteps 50000 --batch-size 256 --workers 16
+  --timesteps 500000 --batch-size 256 --workers 16
 ```
 
 ---

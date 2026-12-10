@@ -26,12 +26,16 @@ RUN wget -q https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2
     && chmod +x /usr/local/bin/vina
 
 # 3. Install Molecular RL dependencies (PyTorch & CUDA are already in the base image)
+# Pin transformers==4.57.3 and tokenizers==0.22.1 to match the SFT checkpoint's
+# BPE list-pair merges format in tokenizer.json, and numpy<2 for RDKit/OpenBabel.
 RUN pip install --no-cache-dir \
+    "numpy>=1.24.0,<2.0.0" \
     rdkit \
     openbabel-wheel \
-    "transformers>=4.30.0" \
-    tokenizers \
+    "transformers==4.57.3" \
+    "tokenizers==0.22.1" \
     "plip>=2.3.0" \
+    lxml \
     pandas \
     scikit-learn \
     tensorboard \
@@ -41,11 +45,11 @@ RUN pip install --no-cache-dir \
 COPY . /app
 
 # 5. Create runtime directories and symlink Linux Vina to /app/bin/vina
-RUN mkdir -p /app/bin /app/checkpoints/hpc_max_run /app/logs/hpc_max_run /app/data/temp \
+RUN mkdir -p /app/bin /app/checkpoints/run_december_1st_week /app/logs/run_december_1st_week /app/data/temp \
     && ln -sf /usr/local/bin/vina /app/bin/vina
 
 # 6. Default Entrypoint: Launch GPU-accelerated training
 ENTRYPOINT ["python", "-u", "scripts/train_ppo_hpc_max.py"]
 
-# Default: GPU execution with 16 parallel CPU docking workers
-CMD ["--timesteps", "250000", "--batch-size", "256", "--workers", "16"]
+# Default: GPU execution for 500,000 timesteps with 16 parallel CPU docking workers
+CMD ["--timesteps", "500000", "--batch-size", "256", "--workers", "16"]

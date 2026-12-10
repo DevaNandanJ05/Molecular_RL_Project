@@ -31,8 +31,8 @@ for %%S in (42 123 2024) do (
     echo   LAUNCHING RUN: SEED %%S
     echo ==============================================================================
     docker run --gpus all --rm ^
-        -v "%cd%\checkpoints:/app/checkpoints/hpc_max_run" ^
-        -v "%cd%\logs:/app/logs/hpc_max_run" ^
+        -v "%cd%\checkpoints:/app/checkpoints/run_december_1st_week" ^
+        -v "%cd%\logs:/app/logs/run_december_1st_week" ^
         mol-rl:gpu ^
         --timesteps %TIMESTEPS% ^
         --batch-size %BATCH_SIZE% ^
@@ -45,7 +45,7 @@ for %%S in (42 123 2024) do (
 echo.
 echo ==============================================================================
 echo   ALL 3 SEED TRIALS COMPLETE! READY FOR STATISTICAL COMPILATION.
-echo   Checkpoints in checkpoints\hpc_max_run\seed_42\, seed_123\, seed_2024\
-echo   Logs in logs\hpc_max_run\seed_42\, seed_123\, seed_2024\
+echo   Checkpoints in checkpoints\seed_42\, seed_123\, seed_2024\
+echo   Logs in logs\seed_42\, seed_123\, seed_2024\
 echo ==============================================================================
 pause

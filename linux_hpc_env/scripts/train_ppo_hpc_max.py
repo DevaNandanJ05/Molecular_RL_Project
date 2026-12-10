@@ -1,9 +1,9 @@
 """
 ===============================================================================
-Windows HPC Max PPO Training Script for Molecular Generation (RTX 3090 24GB)
+HPC Max PPO Training Script for Molecular Generation (CUDA GPU)
 ===============================================================================
 Hardware Target:
-  - GPU: NVIDIA GeForce RTX 3090 (24 GB GDDR6X VRAM, Ampere Compute 8.6)
+  - GPU: NVIDIA CUDA GPU (12+ GB VRAM recommended)
   - CPU: 16-32 Logical Cores (Multiprocessing Pool)
   - RAM: 64 GB DDR4/DDR5
   - OS : Windows 10 / 11 / Windows Server
@@ -11,7 +11,7 @@ Hardware Target:
 Architectural Advancements:
   1. Vectorized GPU Batch Generation:
      Generates 256-512 candidate molecules simultaneously on CUDA in FP16,
-     saturating the RTX 3090 tensor cores and bypassing SB3 single-token bottlenecks.
+     saturating CUDA tensor cores and bypassing SB3 single-token bottlenecks.
   2. Automatic Mixed Precision (AMP / FP16):
      Uses torch.cuda.amp.autocast() and GradScaler for 2x faster matrix math,
      halving activation memory while maintaining gradient stability.
@@ -166,7 +166,7 @@ def _get_adaptive_weights(iteration: int, total_iterations: int, config: dict) -
 # HPC MAX CONFIGURATION
 # ============================================================================
 def get_hpc_max_config() -> dict:
-    """Default hyperparameter configuration optimized for 24 GB RTX 3090."""
+    """Default hyperparameter configuration for CUDA GPU + parallel CPU docking."""
     sft_best = os.path.join(PROJECT_ROOT, "checkpoints", "molgpt_drd2_sft", "best_model")
     sft_path = sft_best if os.path.isdir(sft_best) else "msb-roshan/molgpt"
 
@@ -178,7 +178,7 @@ def get_hpc_max_config() -> dict:
         "sft_model_path": sft_path,
         "reference_json": os.path.join(PROJECT_ROOT, "data", "reference", "haloperidol_fingerprint.json"),
 
-        # GPU Batch Generation & Sizing (Floods 24 GB VRAM)
+        # GPU Batch Generation & Sizing
         "rollout_batch_size": 256,       # Molecules generated per RL rollout iteration (256 or 512)
         "max_length": 65,                # Max token sequence length (Increased from 50 to allow 300-450 Da DRD2 targets)
         "temperature": 0.85,             # Sampling temperature (exploration)
@@ -495,7 +495,7 @@ class MolGPTPPOModel(nn.Module):
             nn.Linear(256, 1)
         ).to(self.device)
 
-        # Unfreeze all transformer blocks for end-to-end RL fine-tuning on 24 GB VRAM
+        # Unfreeze all transformer blocks for end-to-end RL fine-tuning on CUDA GPU
         for param in self.actor.parameters():
             param.requires_grad = True
 
@@ -503,7 +503,7 @@ class MolGPTPPOModel(nn.Module):
     def generate_batch(self, batch_size: int, max_length: int = 35,
                        temperature: float = 0.85, top_k: int = 40, top_p: float = 0.92) -> tuple:
         """
-        Generates a massive batch of molecules directly on the RTX 3090 using FP16 AMP.
+        Generates a batch of molecules directly on GPU using FP16 AMP.
         Returns:
             input_ids: [B, L] tensor of generated token IDs
             attention_mask: [B, L] attention mask
@@ -869,7 +869,7 @@ def train_hpc_max(args):
         iter_start_time = time.time()
 
         # ====================================================================
-        # PHASE 1: MASSIVE BATCH GENERATION ON RTX 3090 (GPU)
+        # PHASE 1: BATCH GENERATION ON GPU
         # ====================================================================
         gen_start = time.time()
         input_ids, attention_mask, raw_smiles_list = model.generate_batch(
@@ -1233,7 +1233,7 @@ if __name__ == "__main__":
     # Crucial for Windows multiprocessing safety
     multiprocessing.freeze_support()
 
-    parser = argparse.ArgumentParser(description="Windows HPC Max PPO Training (RTX 3090 24GB)")
+    parser = argparse.ArgumentParser(description="HPC Max PPO Training (CUDA GPU)")
     parser.add_argument("--batch-size", type=int, default=None,
                         help="Rollout batch size generated per iteration on GPU (default: 256; use 512 for max VRAM)")
     parser.add_argument("--lr", type=float, default=None,

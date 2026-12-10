@@ -30,8 +30,8 @@ for SEED in "${SEEDS[@]}"; do
     if command -v docker &> /dev/null && docker info &> /dev/null; then
         echo "Running via Docker GPU container..."
         docker run --gpus all --rm \
-            -v "$(pwd)/checkpoints:/app/checkpoints/hpc_max_run" \
-            -v "$(pwd)/logs:/app/logs/hpc_max_run" \
+            -v "$(pwd)/checkpoints:/app/checkpoints/run_december_1st_week" \
+            -v "$(pwd)/logs:/app/logs/run_december_1st_week" \
             mol-rl:gpu \
             --timesteps "$TIMESTEPS" \
             --batch-size "$BATCH_SIZE" \
@@ -52,5 +52,5 @@ done
 echo ""
 echo "=============================================================================="
 echo "  ALL 3 SEED TRIALS COMPLETE! READY FOR STATISTICAL COMPILATION."
-echo "  Results stored in logs/hpc_max_run/seed_42/, seed_123/, seed_2024/"
+echo "  Results stored in logs/seed_42/, seed_123/, seed_2024/"
 echo "=============================================================================="
