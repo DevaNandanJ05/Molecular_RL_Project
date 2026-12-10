@@ -62,7 +62,13 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.amp import autocast, GradScaler
+from torch.amp import autocast
+try:
+    from torch.amp import GradScaler
+    _GRAD_SCALER_NEEDS_DEVICE = True
+except ImportError:
+    from torch.cuda.amp import GradScaler
+    _GRAD_SCALER_NEEDS_DEVICE = False
 from torch.utils.tensorboard import SummaryWriter
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
@@ -772,7 +778,11 @@ def train_hpc_max(args):
         {"params": model.actor.parameters(), "lr": config["learning_rate"], "weight_decay": 0.01},
         {"params": model.critic.parameters(), "lr": config["critic_lr"], "weight_decay": 0.01}
     ])
-    scaler = GradScaler("cuda", enabled=(device.type == "cuda"))
+    scaler = (
+        GradScaler("cuda", enabled=(device.type == "cuda"))
+        if _GRAD_SCALER_NEEDS_DEVICE
+        else GradScaler(enabled=(device.type == "cuda"))
+    )
 
     # Replay buffer and Docking cache
     chemical_memory = ChemicalMemory(recent_size=1500, topk_size=config["topk_buffer_size"])
