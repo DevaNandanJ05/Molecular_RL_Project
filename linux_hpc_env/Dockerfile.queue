@@ -1,0 +1,17 @@
+# ==============================================================================
+# Continuous Multi-Run Queue Docker Image (500k Grand Run + 3x250k Seeds)
+# Builds on top of mol-rl:gpu (run `docker build -f Dockerfile.gpu -t mol-rl:gpu .` first)
+# ==============================================================================
+FROM mol-rl:gpu
+
+ENV BATCH_SIZE=256
+ENV WORKERS=24
+
+COPY run_full_queue.sh /app/run_full_queue.sh
+
+RUN sed -i 's/\r$//' /app/run_full_queue.sh /app/run_3_seeds.sh && \
+    chmod +x /app/run_full_queue.sh /app/run_3_seeds.sh && \
+    mkdir -p /app/checkpoints/grand_run_500k /app/checkpoints/seeds_250k \
+             /app/logs/grand_run_500k /app/logs/seeds_250k
+
+ENTRYPOINT ["/bin/bash", "/app/run_full_queue.sh"]
