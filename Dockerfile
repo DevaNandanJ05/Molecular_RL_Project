@@ -31,22 +31,25 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel
 RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
 
 # 5. Install RDKit, OpenBabel Python bindings, and Molecular RL dependencies
+# Pin transformers==4.57.3 / tokenizers==0.22.1 / numpy<2 and install plip with --no-deps
 RUN pip install --no-cache-dir \
+    "numpy>=1.24.0,<2.0.0" \
     rdkit \
     openbabel-wheel \
-    "transformers>=4.30.0" \
-    tokenizers \
-    "plip>=2.3.0" \
+    "transformers==4.57.3" \
+    "tokenizers==0.22.1" \
+    lxml \
     pandas \
     scikit-learn \
     tensorboard \
-    biopython
+    biopython \
+    && pip install --no-cache-dir --no-deps "plip>=2.3.0"
 
 # 6. Copy project source code into container
 COPY . /app
 
 # 7. Create output directories and symlink Linux Vina to bin/vina
-RUN mkdir -p /app/bin /app/checkpoints/hpc_max_run /app/logs/hpc_max_run /app/data/temp \
+RUN mkdir -p /app/bin /app/checkpoints/run_december_1st_week /app/logs/run_december_1st_week /app/data/temp \
     && ln -sf /usr/local/bin/vina /app/bin/vina
 
 # 8. Entrypoint runs training with unbuffered real-time stdout

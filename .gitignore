@@ -12,6 +12,10 @@ checkpoints/molgpt_drd2_sft/*
 !checkpoints/molgpt_drd2_sft/best_model/
 !checkpoints/molgpt_drd2_sft/final_model/
 !checkpoints/molgpt_drd2_sft/training_log.json
+!checkpoints/molgpt_drd2_sft_v2/
+checkpoints/molgpt_drd2_sft_v2/*
+!checkpoints/molgpt_drd2_sft_v2/best_model/
+!checkpoints/molgpt_drd2_sft_v2/training_log.json
 checkpoints/*.pth
 checkpoints/*.pt
 checkpoints/*.zip

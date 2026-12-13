@@ -18,7 +18,7 @@ What this script does:
        standard next-token prediction (teacher forcing).
     3. Saves the fine-tuned model checkpoint to  checkpoints/molgpt_drd2_sft/
 
-After running this script, update train_ppo_linux_hpc.py to load the
+After running this script, update train_ppo_vina_gpu.py to load the
 fine-tuned model instead of the raw msb-roshan/molgpt.
 
 Usage:
@@ -44,6 +44,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 # RDKit for SMILES validation and canonicalization
 from rdkit import Chem
 from rdkit.Chem import Descriptors, QED
+from rdkit.Chem.MolStandardize import rdMolStandardize
 from rdkit import RDLogger
 RDLogger.DisableLog('rdApp.*')
 
@@ -150,7 +151,7 @@ def download_drd2_actives_chembl(
     print(f"  Total unique DRD2 actives found: {len(valid_molecules)}")
 
     # Save to file
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with open(output_path, 'w') as f:
         for smi in valid_molecules:
             f.write(smi + '\n')
@@ -188,7 +189,7 @@ def _load_local_smiles(path: str) -> list:
                         unique_smiles.add(row[1].strip())
             
             # Write out the curated SMILES
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             with open(path, 'w') as f:
                 for smi in unique_smiles:
                     if smi:
@@ -208,8 +209,8 @@ def _load_local_smiles(path: str) -> list:
                 "Cc1nc2n(c(=O)c1CCN1CCC(c3noc4cc(F)ccc34)CC1)CCCC2", # Risperidone
                 "O=C1CCc2ccc(OCCCCN3CCN(c4cccc(Cl)c4Cl)CC3)cc2N1",   # Aripiprazole
                 "CN1CCN(C2=Nc3cc(Cl)ccc3Nc3ccccc32)CC1",             # Clozapine
-                "CN1CCN(C2=Nc3ccccc3Sc3cc(C)cNN32)CC1",              # Olanzapine
-                "O=C(CCCN1CCN(c2cccc(Cl)c2)CC1)c1ccc(F)cc1",         # Droperidol
+                "Cc1cc2c(s1)Nc1ccccc1N=C2N1CCN(C)CC1",               # Olanzapine
+                "O=C(CCCN1CCN(c2c[nH]c3ccccc23)CC1)c1ccc(F)cc1",     # Droperidol-class butyrophenone
                 "CN1CCN(c2ccc(C(F)(F)F)cc2)CC1",                     # TFMPP (partial)
                 "Clc1ccc(N2CCN(CCCNC(=O)c3cc4ccccc4[nH]3)CC2)cc1Cl", # Lurasidone fragment
                 "CC1CN(C2CCN(c3nsc4ccccc34)CC2)CCO1",                # Isomer/Fragment
@@ -225,16 +226,43 @@ def _load_local_smiles(path: str) -> list:
                 "O=C(CCCN1CCC(n2c(=O)[nH]c3ccccc32)CC1)c1ccc(F)cc1", # Benperidol
                 "CN1CCN(C2=Nc3ccccc3Sc3cc(Cl)ccc32)CC1",             # Clotiapine
             ]
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             with open(path, 'w') as f:
                 for smi in fallback_smiles:
                     f.write(smi + '\n')
             print(f"[SFT] Wrote {len(fallback_smiles)} emergency fallback SMILES to {path}")
 
-    with open(path, 'r') as f:
-        smiles = [line.strip() for line in f if line.strip()]
-    print(f"  Loaded {len(smiles)} SMILES from local file: {path}")
-    return smiles
+    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+        raw_smiles = [line.strip() for line in f if line.strip()]
+
+    # Clean, uncharge, salt-strip, and canonical-deduplicate
+    uncharger = rdMolStandardize.Uncharger()
+    seen = set()
+    cleaned = []
+    for s in raw_smiles:
+        mol = Chem.MolFromSmiles(s)
+        if mol is None:
+            continue
+        if '.' in s:
+            frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=True)
+            if not frags:
+                continue
+            mol = max(frags, key=lambda m: m.GetNumHeavyAtoms())
+        try:
+            mol = uncharger.uncharge(mol)
+            Chem.SanitizeMol(mol)
+        except Exception:
+            continue
+        mw = Descriptors.MolWt(mol)
+        if mw < 120.0 or mw > 650.0:
+            continue
+        canon = Chem.MolToSmiles(mol, canonical=True)
+        if canon not in seen:
+            seen.add(canon)
+            cleaned.append(canon)
+
+    print(f"  Loaded {len(raw_smiles)} raw SMILES -> {len(cleaned)} clean unique neutral canonical SMILES from: {path}")
+    return cleaned
 
 
 # ============================================================================
@@ -257,44 +285,43 @@ class SMILESDataset(Dataset):
         self.max_length = max_length
         self.smiles_list = smiles_list
 
-        # Pre-tokenize all SMILES for speed
+        bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else tokenizer.eos_token_id
+        eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else tokenizer.pad_token_id
+
+        # Pre-tokenize all SMILES for speed, explicitly wrapping with <bos> and <eos>
         self.encoded = []
         skipped = 0
         for smi in smiles_list:
-            # Add BOS token at the start
-            text = smi
-            tokens = tokenizer.encode(text, add_special_tokens=True)
-            if len(tokens) < 3:  # Skip trivially short molecules
+            tokens = tokenizer.encode(smi, add_special_tokens=False)
+            if len(tokens) < 1:
                 skipped += 1
                 continue
-            self.encoded.append(tokens)
+            if len(tokens) > self.max_length - 2:
+                tokens = tokens[: self.max_length - 2]
+            self.encoded.append([bos_id] + tokens + [eos_id])
 
         if skipped > 0:
-            print(f"  [Dataset] Skipped {skipped} trivially short SMILES (< 3 tokens)")
-        print(f"  [Dataset] Prepared {len(self.encoded)} training sequences")
+            print(f"  [Dataset] Skipped {skipped} empty SMILES")
+        print(f"  [Dataset] Prepared {len(self.encoded)} training sequences (with <bos>={bos_id} & <eos>={eos_id})")
 
     def __len__(self):
         return len(self.encoded)
 
     def __getitem__(self, idx):
         tokens = self.encoded[idx]
+        seq_len = len(tokens)
 
-        # Truncate if too long
-        if len(tokens) > self.max_length:
-            tokens = tokens[:self.max_length]
-
-        # Pad if too short
         pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
-        pad_length = self.max_length - len(tokens)
-        attention_mask = [1] * len(tokens) + [0] * pad_length
-        tokens = tokens + [pad_id] * pad_length
+        pad_length = self.max_length - seq_len
+        attention_mask = [1] * seq_len + [0] * pad_length
+        padded = tokens + [pad_id] * pad_length
 
-        input_ids = torch.tensor(tokens, dtype=torch.long)
+        input_ids = torch.tensor(padded, dtype=torch.long)
         attention_mask = torch.tensor(attention_mask, dtype=torch.long)
 
-        # Labels: same as input_ids, but with padding positions = -100
+        # Keep <bos> and <eos> inside labels; mask ONLY trailing padding positions to -100
         labels = input_ids.clone()
-        labels[attention_mask == 0] = -100
+        labels[seq_len:] = -100
 
         return {
             'input_ids': input_ids,
@@ -326,7 +353,7 @@ def finetune(
     generation toward DRD2-like chemical space.
     """
     if output_dir is None:
-        output_dir = os.path.join(project_root, "checkpoints", "molgpt_drd2_sft")
+        output_dir = os.path.join(project_root, "checkpoints", "molgpt_drd2_sft_v2")
 
     os.makedirs(output_dir, exist_ok=True)
     random.seed(seed)
@@ -363,11 +390,12 @@ def finetune(
     print(f"[SFT] Total parameters     : {total_params:,}")
     print(f"[SFT] Trainable parameters : {trainable_params:,}")
 
-    # Train/validation split
-    random.shuffle(smiles_list)
-    val_size = max(1, int(len(smiles_list) * val_split))
-    train_smiles = smiles_list[val_size:]
-    val_smiles = smiles_list[:val_size]
+    # Train/validation split on deduplicated copy
+    shuffled_smiles = list(smiles_list)
+    random.shuffle(shuffled_smiles)
+    val_size = max(1, int(len(shuffled_smiles) * val_split))
+    train_smiles = shuffled_smiles[val_size:]
+    val_smiles = shuffled_smiles[:val_size]
 
     print(f"[SFT] Training   : {len(train_smiles)} molecules")
     print(f"[SFT] Validation : {len(val_smiles)} molecules")
@@ -375,24 +403,27 @@ def finetune(
     train_dataset = SMILESDataset(train_smiles, tokenizer, max_length)
     val_dataset = SMILESDataset(val_smiles, tokenizer, max_length)
 
+    use_pin = (device.type == "cuda")
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True,
-        num_workers=0, pin_memory=True, drop_last=True,
+        num_workers=0, pin_memory=use_pin, drop_last=(len(train_dataset) >= batch_size),
     )
     val_loader = DataLoader(
         val_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=0, pin_memory=True,
+        num_workers=0, pin_memory=use_pin,
     )
 
-    # Optimizer and scheduler
+    # Optimizer, scheduler & AMP scaler
     optimizer = AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     scheduler = CosineAnnealingLR(optimizer, T_max=epochs, eta_min=lr * 0.1)
+    use_amp = (device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if hasattr(torch, "amp") else torch.cuda.amp.GradScaler(enabled=use_amp)
 
     # Training metrics
     best_val_loss = float('inf')
     training_log = []
 
-    print(f"\n[SFT] Starting fine-tuning...\n")
+    print(f"\n[SFT] Starting fine-tuning (AMP FP16={use_amp})...\n")
 
     for epoch in range(1, epochs + 1):
         # ── Training Phase ────────────────────────────────────────────
@@ -405,20 +436,25 @@ def finetune(
             attention_mask = batch['attention_mask'].to(device)
             labels = batch['labels'].to(device)
 
-            outputs = model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                labels=labels,
-            )
-            loss = outputs.loss
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type="cuda", enabled=use_amp, dtype=torch.float16):
+                outputs = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                )
+                loss = outputs.loss
 
-            optimizer.zero_grad()
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
 
             total_train_loss += loss.item()
             train_steps += 1
+            if train_steps % 200 == 0:
+                print(f"    [Epoch {epoch}/{epochs}] step {train_steps}/{len(train_loader)} | loss={total_train_loss/train_steps:.4f}", flush=True)
 
         avg_train_loss = total_train_loss / max(train_steps, 1)
 
@@ -457,19 +493,22 @@ def finetune(
         model.eval()
         with torch.no_grad():
             for _ in range(n_samples):
-                bos_id = tokenizer.bos_token_id or tokenizer.eos_token_id
+                bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else tokenizer.eos_token_id
                 input_ids = torch.tensor([[bos_id]], device=device)
                 output = model.generate(
                     input_ids,
-                    max_new_tokens=100,
+                    max_new_tokens=64,
                     do_sample=True,
                     top_k=50,
                     top_p=0.95,
                     temperature=1.0,
+                    eos_token_id=tokenizer.eos_token_id,
                     pad_token_id=tokenizer.pad_token_id,
                 )
                 decoded = tokenizer.decode(output[0], skip_special_tokens=True).strip()
-                cleaned = decoded.replace(" ", "").split(".")[0]
+                cleaned = decoded.replace(" ", "")
+                if "." in cleaned:
+                    continue
                 mol = Chem.MolFromSmiles(cleaned)
                 if mol is not None:
                     n_valid += 1
@@ -522,7 +561,7 @@ def finetune(
     print(f"  Best Model Saved To  : {os.path.join(output_dir, 'best_model')}")
     print(f"  Final Model Saved To : {final_path}")
     print(f"  Training Log         : {log_path}")
-    print(f"\n  Next Step: Update train_ppo_linux_hpc.py to load the fine-tuned model:")
+    print(f"\n  Next Step: Update train_ppo_vina_gpu.py to load the fine-tuned model:")
     print(f"    \"sft_model_path\": \"{os.path.join(output_dir, 'best_model')}\"")
     print(f"{'='*70}\n")
 

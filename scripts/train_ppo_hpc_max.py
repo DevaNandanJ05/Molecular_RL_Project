@@ -56,6 +56,7 @@ import argparse
 import signal
 from collections import deque, OrderedDict
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
 
 import numpy as np
@@ -75,6 +76,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 # RDKit imports
 from rdkit import Chem
 from rdkit.Chem import AllChem, Descriptors, QED, rdMolDescriptors
+from rdkit.Chem.Scaffolds import MurckoScaffold
 from rdkit import DataStructs
 from rdkit import RDLogger
 from rdkit.Contrib.SA_Score import sascorer as _sascorer
@@ -157,12 +159,12 @@ def _get_adaptive_weights(iteration: int, total_iterations: int, config: dict) -
         t = 1.0
 
     return {
-        # KL beta: starts at 10% of configured value, ramps to 100%
-        "prior_kl_beta":   config["prior_kl_beta"] * (0.1 + 0.9 * t),
+        # KL beta: starts at 50% of configured value (0.25) to prevent Phase-1 collapse, ramps to 100%
+        "prior_kl_beta":   config["prior_kl_beta"] * (0.5 + 0.5 * t),
         # IF-ARS ASP114 weight: starts at 0, ramps to full value
         "ifars_w_asp114":  config["ifars_w_asp114"] * t,
-        # Diversity penalty: starts at 60% (let agent explore), ramps to 100%
-        "diversity_penalty": config["diversity_penalty"] * (0.6 + 0.4 * t),
+        # Diversity penalty: starts at 80%, ramps to 100%
+        "diversity_penalty": config["diversity_penalty"] * (0.8 + 0.2 * t),
         # Phase label for logging
         "phase": 1 if progress < warmup_end else (2 if progress < rampup_end else 3),
     }
@@ -173,8 +175,14 @@ def _get_adaptive_weights(iteration: int, total_iterations: int, config: dict) -
 # ============================================================================
 def get_hpc_max_config() -> dict:
     """Default hyperparameter configuration for CUDA GPU + parallel CPU docking."""
+    sft_v2 = os.path.join(PROJECT_ROOT, "checkpoints", "molgpt_drd2_sft_v2", "best_model")
     sft_best = os.path.join(PROJECT_ROOT, "checkpoints", "molgpt_drd2_sft", "best_model")
-    sft_path = sft_best if os.path.isdir(sft_best) else "msb-roshan/molgpt"
+    if os.path.isdir(sft_v2):
+        sft_path = sft_v2
+    elif os.path.isdir(sft_best):
+        sft_path = sft_best
+    else:
+        sft_path = "msb-roshan/molgpt"
 
     return {
         # File paths
@@ -201,7 +209,7 @@ def get_hpc_max_config() -> dict:
         "critic_lr": 1e-4,               # Critic (value head) learning rate
         "clip_range": 0.2,               # PPO clipping epsilon
         "value_coef": 0.5,               # Value function loss coefficient
-        "entropy_coef": 0.05,            # Entropy bonus coefficient (REINVENT: 0.05-0.10 for chemical diversity)
+        "entropy_coef": 0.08,            # Entropy bonus coefficient (REINVENT: 0.05-0.10 for chemical diversity)
         "max_grad_norm": 0.5,            # Aggressive gradient clipping for FP16 training
         "target_kl": 0.05,               # Early-stopping threshold (Raised from 0.015 to match actual variance and restore full update budget)
 
@@ -690,27 +698,68 @@ class FrozenPriorModel:
 # ============================================================================
 class ChemicalMemory:
     """
-    Tracks recent Morgan fingerprints for Tanimoto diversity enforcement and
-    stores the Top-K highest-affinity molecules for scaffold replay.
+    REINVENT-style Diversity Filter + Top-K Chemical Replay.
+    Combines:
+      1. Canonical SMILES repeat-count bucket limits (prevents farming 1 molecule)
+      2. Bemis-Murcko scaffold bucket limits (encourages multi-scaffold exploration)
+      3. Tanimoto similarity penalty against recent 2048-bit Morgan fingerprints
+      4. Top-K high-affinity replay bonus for productive intermediate similarity
     """
-    def __init__(self, recent_size: int = 1500, topk_size: int = 100):
+    def __init__(self, recent_size: int = 1500, topk_size: int = 100,
+                 smiles_bucket_max: int = 8, scaffold_bucket_max: int = 25):
         self.recent_fps = deque(maxlen=recent_size)
         self.topk_molecules = []  # list of (reward, smiles, fp)
         self.topk_size = topk_size
+        self.smiles_counts = {}
+        self.scaffold_counts = {}
+        self.smiles_bucket_max = smiles_bucket_max
+        self.scaffold_bucket_max = scaffold_bucket_max
 
-    def check_diversity(self, mol, threshold: float = 0.75, penalty: float = 2.5) -> float:
-        """Returns penalty if candidate is too similar to recently generated molecules."""
-        if len(self.recent_fps) == 0:
-            fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
-            self.recent_fps.append(fp)
-            return 0.0
+    @staticmethod
+    def _get_scaffold(mol, fallback_smiles: str) -> str:
+        try:
+            scaf = MurckoScaffold.GetScaffoldForMol(mol)
+            scaf_smi = Chem.MolToSmiles(scaf, canonical=True) if scaf is not None else ""
+            return scaf_smi if scaf_smi else fallback_smiles
+        except Exception:
+            return fallback_smiles
 
+    def check_diversity(self, mol, threshold: float = 0.75, penalty: float = 2.5,
+                        canon_smiles: str = None, batch_repeat_idx: int = 1) -> tuple:
+        """
+        Evaluate diversity filter for a valid molecule.
+        Returns (penalty_to_subtract, bucket_full_bool).
+        When bucket_full is True (excessive global or intra-batch repeats),
+        caller clamps reward to <= -2.0 so PPO explores new chemical space.
+        """
+        canon = canon_smiles or Chem.MolToSmiles(mol, canonical=True)
         fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
-        sims = DataStructs.BulkTanimotoSimilarity(fp, list(self.recent_fps))
+
+        sims = DataStructs.BulkTanimotoSimilarity(fp, list(self.recent_fps)) if self.recent_fps else []
         max_sim = max(sims) if sims else 0.0
         self.recent_fps.append(fp)
 
-        return penalty if max_sim > threshold else 0.0
+        cnt = self.smiles_counts.get(canon, 0) + 1
+        self.smiles_counts[canon] = cnt
+
+        scaf = self._get_scaffold(mol, canon)
+        scaf_cnt = self.scaffold_counts.get(scaf, 0) + 1
+        self.scaffold_counts[scaf] = scaf_cnt
+
+        # Hard REINVENT bucket cap: >2 copies in same batch OR >smiles_bucket_max globally
+        if batch_repeat_idx > 2 or cnt > self.smiles_bucket_max:
+            return penalty * 3.0, True
+
+        # Escalating soft penalty for exact repeats, saturated scaffolds, or close analogs
+        div_pen = 0.0
+        if cnt > 1:
+            div_pen = penalty * min(3.0, 1.0 + 0.5 * (cnt - 1))
+        elif scaf_cnt > self.scaffold_bucket_max:
+            div_pen = penalty * 1.5
+        elif max_sim > threshold:
+            div_pen = penalty
+
+        return div_pen, False
 
     def add_topk(self, reward: float, smiles: str, mol, bonus_val: float = 1.0) -> float:
         """Updates Top-K replay buffer and returns scaffold similarity exploration bonus."""
@@ -743,6 +792,8 @@ class ChemicalMemory:
         return {
             "recent_fps": [fp.ToBitString() for fp in self.recent_fps],
             "topk": [(float(r), s, fp.ToBitString()) for r, s, fp in self.topk_molecules],
+            "smiles_counts": dict(self.smiles_counts),
+            "scaffold_counts": dict(self.scaffold_counts),
         }
 
     def load_state(self, state: dict):
@@ -754,6 +805,8 @@ class ChemicalMemory:
         self.topk_molecules = []
         for r, s, bs in state.get("topk", []):
             self.topk_molecules.append((float(r), s, DataStructs.CreateFromBitString(bs)))
+        self.smiles_counts = dict(state.get("smiles_counts", {}))
+        self.scaffold_counts = dict(state.get("scaffold_counts", {}))
 
 
 def datetime_now() -> str:
@@ -790,11 +843,15 @@ def train_hpc_max(args):
         print(f"===============================================================================")
 
     config = get_hpc_max_config()
+    # Auto-cap mini_batch_size on <= 6 GB GPUs (e.g., 4 GB RTX 3050) to prevent CUDA OOM
+    if device.type == "cuda" and vram_total < 6.0:
+        config["mini_batch_size"] = min(config["mini_batch_size"], 16)
     # Apply CLI overrides
     if args.batch_size: config["rollout_batch_size"] = args.batch_size
     if args.lr: config["learning_rate"] = args.lr
     if args.timesteps: config["total_timesteps"] = args.timesteps
     if args.workers: config["docking_workers"] = args.workers
+    if args.exhaustiveness: config["vina_exhaustiveness"] = args.exhaustiveness
     if args.sft_path: config["sft_model_path"] = args.sft_path
 
     # Set random seeds for scientific reproducibility
@@ -974,7 +1031,7 @@ def train_hpc_max(args):
         gen_time = time.time() - gen_start
 
         # Compute old log-probabilities and prior log-probabilities in VRAM-safe chunks
-        eval_chunk = 64
+        eval_chunk = 16 if (device.type == "cuda" and vram_total < 6.0) else 64
         old_lp_chunks, old_val_chunks, prior_lp_chunks = [], [], []
         model.actor.eval()
         model.critic.eval()
@@ -1057,6 +1114,12 @@ def train_hpc_max(args):
                 smi_key, orig_idxs = future_to_info[future]
                 try:
                     res = future.result()
+                except BrokenProcessPool as pool_e:
+                    print(f"\n[{datetime_now()}] [CRITICAL] Worker pool crashed ({pool_e}). Lower --workers (e.g., 8 or 10) and retry. Aborting iteration {iteration} without corrupting logs/checkpoint.", flush=True)
+                    interrupted = True
+                    for pending_f in future_to_info:
+                        pending_f.cancel()
+                    break
                 except Exception as fut_e:
                     if not interrupted:
                         print(f"[{datetime_now()}] [POOL WARNING] Future failed for {smi_key[:40]!r}: {fut_e}", flush=True)
@@ -1104,6 +1167,7 @@ def train_hpc_max(args):
         qed_scores = []
         ifars_overlaps = []
         asp114_hits = 0
+        batch_smiles_counts = {}
 
         for idx, res in enumerate(batch_results):
             smi = res["smiles"]
@@ -1114,11 +1178,22 @@ def train_hpc_max(args):
                 valid_count += 1
                 mol = Chem.MolFromSmiles(smi)
                 if mol is not None:
-                    # Diversity penalty against recent molecules
-                    div_pen = chemical_memory.check_diversity(mol, threshold=config["tanimoto_threshold"], penalty=active_div_penalty)
-                    # Scaffold exploration bonus from Top-K replay
-                    topk_bon = chemical_memory.add_topk(base_reward, smi, mol, bonus_val=config["topk_sim_bonus"])
-                    base_reward = base_reward - div_pen + topk_bon
+                    canon_smi = Chem.MolToSmiles(mol, canonical=True)
+                    batch_rep = batch_smiles_counts.get(canon_smi, 0) + 1
+                    batch_smiles_counts[canon_smi] = batch_rep
+                    # REINVENT-style Diversity Filter (repeat bucket + scaffold cap + Tanimoto)
+                    div_pen, bucket_full = chemical_memory.check_diversity(
+                        mol,
+                        threshold=config["tanimoto_threshold"],
+                        penalty=active_div_penalty,
+                        canon_smiles=canon_smi,
+                        batch_repeat_idx=batch_rep,
+                    )
+                    if bucket_full:
+                        base_reward = min(base_reward, -2.0)
+                    else:
+                        topk_bon = chemical_memory.add_topk(base_reward, canon_smi, mol, bonus_val=config["topk_sim_bonus"])
+                        base_reward = base_reward - div_pen + topk_bon
 
                 if res["docking_score"] is not None:
                     docked_scores.append(res["docking_score"])
@@ -1179,7 +1254,7 @@ def train_hpc_max(args):
         # Advantage Estimation: A = R - V(s)
         with torch.no_grad():
             advantages = rewards_tensor - old_values
-            # Normalize advantages
+            adv_raw_std = advantages.std().item()
             adv_mean = advantages.mean()
             adv_std = advantages.std().clamp(min=1e-8)
             normalized_advantages = (advantages - adv_mean) / adv_std
@@ -1193,7 +1268,7 @@ def train_hpc_max(args):
         total_policy_loss = 0.0
         total_value_loss = 0.0
         update_count = 0
-        early_stopped = False
+        early_stopped = (adv_raw_std < 1e-4)
 
         mini_size = config["mini_batch_size"]
         num_minibatches = math.ceil(rollout_size / mini_size)
@@ -1239,7 +1314,7 @@ def train_hpc_max(args):
                     early_stopped = True
                     break
 
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config["max_grad_norm"])
@@ -1404,6 +1479,8 @@ if __name__ == "__main__":
                         help="Force execution on CPU even if CUDA is available")
     parser.add_argument("--run-name", type=str, default=None,
                         help="Custom subfolder name under checkpoints/ and logs/ (default: run_december_1st_week)")
+    parser.add_argument("--exhaustiveness", type=int, default=None,
+                        help="AutoDock Vina exhaustiveness (default: 8; use 4 for faster laptop runs)")
 
     args = parser.parse_args()
     train_hpc_max(args)

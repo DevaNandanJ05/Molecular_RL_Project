@@ -31,6 +31,7 @@ scratch/
 data/temp/
 logs/
 
-# Checkpoints: ONLY include the SFT base model, ignore all training checkpoints
+# Checkpoints: ONLY include the SFT base models, ignore all training checkpoints
 checkpoints/*
 !checkpoints/molgpt_drd2_sft
+!checkpoints/molgpt_drd2_sft_v2
