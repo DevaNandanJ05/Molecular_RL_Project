@@ -43,7 +43,9 @@ Usage during training:
     # }
 """
 
+import hashlib
 import os
+import re
 import sys
 import json
 import uuid
@@ -112,11 +114,43 @@ def _get_obabel_env(obabel_path: str) -> dict:
     return env
 
 
+def extract_mode1_pdbqt(docked_pdbqt_path: str, out_pdbqt_path: str) -> bool:
+    """Extract only MODEL 1 (lowest energy pose) from a multi-model Vina PDBQT."""
+    with open(docked_pdbqt_path, "r", encoding="utf-8", errors="ignore") as f_in:
+        lines = f_in.readlines()
+
+    mode1_lines = []
+    in_mode1 = False
+    has_models = any(line.startswith("MODEL") for line in lines)
+    if has_models:
+        for line in lines:
+            if line.startswith("MODEL 1") or (not in_mode1 and line.startswith("MODEL")):
+                in_mode1 = True
+            elif line.startswith("ENDMDL"):
+                if in_mode1:
+                    mode1_lines.append(line)
+                    break
+            if in_mode1:
+                mode1_lines.append(line)
+    else:
+        mode1_lines = lines
+
+    if not mode1_lines:
+        return False
+
+    with open(out_pdbqt_path, "w", encoding="utf-8") as f_out:
+        f_out.writelines(mode1_lines)
+    return True
+
+
 def _pdbqt_to_pdb(pdbqt_path: str, pdb_path: str, obabel_path: str) -> bool:
     """Convert PDBQT to PDB format using OpenBabel. Returns True on success."""
     env = _get_obabel_env(obabel_path)
     cmd = [obabel_path, pdbqt_path, "-O", pdb_path, "-h"]
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=25)
+    except subprocess.TimeoutExpired:
+        return False
     return result.returncode == 0 and os.path.exists(pdb_path) and os.path.getsize(pdb_path) > 0
 
 
@@ -126,31 +160,42 @@ def _merge_receptor_ligand_pdb(receptor_pdb: str, ligand_pdb: str, complex_pdb: 
     The ligand is written as HETATM records with chain 'Z' and residue
     name 'LIG' so that PLIP can detect it as a small-molecule ligand.
     """
+    max_rec_serial = 0
     with open(complex_pdb, "w") as out:
         # Write receptor ATOM records
         with open(receptor_pdb, "r") as rec:
             for line in rec:
                 if line.startswith("ATOM") or line.startswith("HETATM"):
                     out.write(line)
+                    try:
+                        max_rec_serial = max(max_rec_serial, int(line[6:11]))
+                    except ValueError:
+                        max_rec_serial += 1
             out.write("TER\n")
 
         # Write ligand atoms as HETATM with chain Z, residue LIG
-        atom_serial = 9001
+        atom_serial = max(9001, max_rec_serial + 101)
         with open(ligand_pdb, "r") as lig:
             for line in lig:
                 if line.startswith("ATOM") or line.startswith("HETATM"):
+                    raw_line = line.rstrip("\r\n")
                     record = "HETATM"
                     serial = f"{atom_serial:>5d}"
-                    atom_name = line[12:16]
-                    alt_loc = line[16:17]
+                    atom_name = raw_line[12:16]
+                    alt_loc = raw_line[16:17]
                     res_name = "LIG"
                     chain = "Z"
                     res_seq = "   1"
-                    icode = line[26:27]
-                    coords = line[30:54]
-                    occupancy = line[54:60] if len(line) > 60 else " 1.00 "
-                    bfactor = line[60:66] if len(line) > 66 else "  0.00"
-                    element = line[76:78].strip() if len(line) > 78 else atom_name.strip()[0]
+                    icode = raw_line[26:27]
+                    coords = raw_line[30:54]
+                    occupancy = raw_line[54:60] if len(raw_line) >= 60 else " 1.00 "
+                    bfactor = raw_line[60:66] if len(raw_line) >= 66 else "  0.00"
+                    elem_field = raw_line[76:78].strip() if len(raw_line) >= 78 else ""
+                    if elem_field:
+                        element = elem_field
+                    else:
+                        alpha_only = re.sub(r"[^A-Za-z]", "", atom_name)
+                        element = alpha_only[:2].upper() if alpha_only[:2].upper() in {"CL", "BR"} else (alpha_only[:1].upper() or "C")
 
                     new_line = (
                         f"{record}{serial} {atom_name}{alt_loc}{res_name:>3s} "
@@ -516,9 +561,10 @@ class PLIPAnalyzer:
         self.temp_dir = os.path.join(PROJECT_ROOT, "data", "temp")
         os.makedirs(self.temp_dir, exist_ok=True)
 
-        # Pre-convert receptor PDBQT to PDB once (atomic write prevents multi-worker race)
+        # Pre-convert receptor PDBQT to PDB once (keyed by receptor path hash; atomic write)
+        rec_hash = hashlib.sha256(os.path.abspath(self.receptor_pdbqt).encode("utf-8")).hexdigest()[:10]
         self._receptor_pdb_cache = os.path.join(
-            self.temp_dir, "receptor_plip_cache.pdb"
+            self.temp_dir, f"receptor_plip_cache_{rec_hash}.pdb"
         )
         if not os.path.exists(self._receptor_pdb_cache) or os.path.getsize(self._receptor_pdb_cache) == 0:
             tmp_rec = os.path.join(
@@ -601,30 +647,8 @@ class PLIPAnalyzer:
 
         try:
             # Step 0: Extract Mode 1 (lowest energy binding pose) from multi-model Vina output
-            with open(docked_pdbqt_path, "r", encoding="utf-8", errors="ignore") as f_in:
-                lines = f_in.readlines()
-
-            mode1_lines = []
-            in_mode1 = False
-            has_models = any(line.startswith("MODEL") for line in lines)
-            if has_models:
-                for line in lines:
-                    if line.startswith("MODEL 1") or (not in_mode1 and line.startswith("MODEL")):
-                        in_mode1 = True
-                    elif line.startswith("ENDMDL"):
-                        if in_mode1:
-                            mode1_lines.append(line)
-                            break
-                    if in_mode1:
-                        mode1_lines.append(line)
-            else:
-                mode1_lines = lines
-
-            if not mode1_lines:
+            if not extract_mode1_pdbqt(docked_pdbqt_path, temp_mode1_pdbqt):
                 return empty_result
-
-            with open(temp_mode1_pdbqt, "w", encoding="utf-8") as f_out:
-                f_out.writelines(mode1_lines)
 
             # Step 1: Convert isolated Mode 1 ligand PDBQT to PDB
             if not _pdbqt_to_pdb(temp_mode1_pdbqt, temp_lig_pdb, self.obabel_path):

@@ -9,8 +9,8 @@ ENV WORKERS=24
 
 COPY run_full_queue.sh /app/run_full_queue.sh
 
-RUN sed -i 's/\r$//' /app/run_full_queue.sh /app/run_3_seeds.sh && \
-    chmod +x /app/run_full_queue.sh /app/run_3_seeds.sh && \
+RUN sed -i 's/\r$//' /app/*.sh && \
+    chmod +x /app/*.sh && \
     mkdir -p /app/checkpoints/grand_run_500k /app/checkpoints/seeds_250k \
              /app/logs/grand_run_500k /app/logs/seeds_250k
 

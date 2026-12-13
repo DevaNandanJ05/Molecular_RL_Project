@@ -41,6 +41,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, PROJECT_ROOT)
 
 from models.reward_oracle import resolve_vina_path, resolve_obabel_path
+from models.plip_wrapper import extract_mode1_pdbqt, _merge_receptor_ligand_pdb
 
 # ----------------------------------------------------------------------
 # Haloperidol -- The Gold Standard DRD2 Antagonist
@@ -136,7 +137,7 @@ def convert_sdf_to_pdbqt(sdf_path: str, pdbqt_path: str, obabel_path: str) -> bo
             env["BABEL_DATADIR"] = candidate
             break
 
-    cmd = [obabel_path, sdf_path, "-O", pdbqt_path, "-h"]
+    cmd = [obabel_path, sdf_path, "-O", pdbqt_path, "-p", "7.4"]
     result = subprocess.run(cmd, capture_output=True, text=True, env=env)
 
     if result.returncode != 0 or not os.path.exists(pdbqt_path) or os.path.getsize(pdbqt_path) == 0:
@@ -175,6 +176,7 @@ def run_vina_docking(
         "--size_z", str(DOCKING_BOX["size_z"]),
         "--exhaustiveness", str(exhaustiveness),
         "--num_modes", str(num_modes),
+        "--seed", "42",
     ]
 
     if cpu > 0:
@@ -247,50 +249,8 @@ def pdbqt_to_pdb(pdbqt_path: str, pdb_path: str, obabel_path: str) -> bool:
 
 
 def merge_receptor_ligand_pdb(receptor_pdb: str, ligand_pdb: str, complex_pdb: str):
-    """
-    Merge receptor and docked ligand PDB files into a single complex PDB.
-    The ligand is assigned chain 'Z' and residue name 'LIG' so PLIP
-    can detect it as a heteroatom ligand.
-    """
-    with open(complex_pdb, "w") as out:
-        # Write receptor atoms
-        with open(receptor_pdb, "r") as rec:
-            for line in rec:
-                if line.startswith("ATOM") or line.startswith("HETATM"):
-                    out.write(line)
-            out.write("TER\n")
-
-        # Write ligand atoms as HETATM with chain Z and residue LIG
-        atom_serial = 9001  # Start ligand atom numbering high to avoid clashes
-        with open(ligand_pdb, "r") as lig:
-            for line in lig:
-                if line.startswith("ATOM") or line.startswith("HETATM"):
-                    # PDB format: columns are fixed-width
-                    # Rewrite as HETATM with chain Z, residue LIG, resnum 1
-                    record = "HETATM"
-                    serial = f"{atom_serial:>5d}"
-                    atom_name = line[12:16]
-                    alt_loc = line[16:17]
-                    res_name = "LIG"
-                    chain = "Z"
-                    res_seq = "   1"
-                    icode = line[26:27]
-                    coords = line[30:54]
-                    occupancy = line[54:60] if len(line) > 60 else " 1.00 "
-                    bfactor = line[60:66] if len(line) > 66 else "  0.00"
-                    element = line[76:78].strip() if len(line) > 78 else atom_name.strip()[0]
-
-                    new_line = (
-                        f"{record}{serial} {atom_name}{alt_loc}{res_name:>3s} "
-                        f"{chain}{res_seq}{icode}   {coords}{occupancy}{bfactor}"
-                        f"          {element:>2s}  \n"
-                    )
-                    out.write(new_line)
-                    atom_serial += 1
-            out.write("TER\n")
-
-        out.write("END\n")
-
+    """Merge receptor and docked ligand PDB files into a single complex PDB."""
+    _merge_receptor_ligand_pdb(receptor_pdb, ligand_pdb, complex_pdb)
     print(f"[OK] Complex PDB written: {complex_pdb}")
 
 
@@ -802,6 +762,7 @@ def main():
     temp_sdf = os.path.join(temp_dir, f"haloperidol_{run_id}.sdf")
     temp_lig_pdbqt = os.path.join(temp_dir, f"haloperidol_{run_id}.pdbqt")
     temp_docked_pdbqt = os.path.join(temp_dir, f"haloperidol_{run_id}_docked.pdbqt")
+    temp_mode1_pdbqt = os.path.join(temp_dir, f"haloperidol_{run_id}_mode1.pdbqt")
     temp_docked_pdb = os.path.join(temp_dir, f"haloperidol_{run_id}_docked.pdb")
     temp_receptor_pdb = os.path.join(temp_dir, f"receptor_{run_id}.pdb")
     temp_complex_pdb = os.path.join(temp_dir, f"complex_{run_id}.pdb")
@@ -854,10 +815,13 @@ def main():
             print("[FATAL] Docking failed. Aborting.")
             sys.exit(1)
 
-        # -- Step 4: Convert docked pose & receptor to PDB --
-        print("\n[Step 4/6] Converting docked pose to PDB for PLIP...")
-        if not pdbqt_to_pdb(temp_docked_pdbqt, temp_docked_pdb, obabel_path):
-            print("[FATAL] Docked PDBQT to PDB conversion failed. Aborting.")
+        # -- Step 4: Extract Mode 1 pose and convert pose & receptor to PDB --
+        print("\n[Step 4/6] Extracting Mode 1 docked pose and converting to PDB for PLIP...")
+        if not extract_mode1_pdbqt(temp_docked_pdbqt, temp_mode1_pdbqt):
+            print("[FATAL] Failed to extract Mode 1 from docked PDBQT. Aborting.")
+            sys.exit(1)
+        if not pdbqt_to_pdb(temp_mode1_pdbqt, temp_docked_pdb, obabel_path):
+            print("[FATAL] Docked Mode 1 PDBQT to PDB conversion failed. Aborting.")
             sys.exit(1)
         print(f"  [OK] Docked ligand PDB: {temp_docked_pdb}")
 
@@ -921,7 +885,7 @@ def main():
 
     finally:
         # -- Cleanup temp files --
-        for f in [temp_sdf, temp_lig_pdbqt, temp_docked_pdbqt,
+        for f in [temp_sdf, temp_lig_pdbqt, temp_docked_pdbqt, temp_mode1_pdbqt,
                   temp_docked_pdb, temp_receptor_pdb, temp_complex_pdb]:
             if os.path.exists(f):
                 try:

@@ -28,24 +28,28 @@ RUN wget -q https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2
 # 3. Install Molecular RL dependencies (PyTorch & CUDA are already in the base image)
 # Pin transformers==4.57.3 and tokenizers==0.22.1 to match the SFT checkpoint's
 # BPE list-pair merges format in tokenizer.json, and numpy<2 for RDKit/OpenBabel.
+# Install plip with --no-deps after openbabel-wheel/numpy/lxml so openbabel>=3.2.0
+# does not overwrite openbabel-wheel's site-packages/openbabel/.
 RUN pip install --no-cache-dir \
     "numpy>=1.24.0,<2.0.0" \
     rdkit \
     openbabel-wheel \
     "transformers==4.57.3" \
     "tokenizers==0.22.1" \
-    "plip>=2.3.0" \
     lxml \
     pandas \
     scikit-learn \
     tensorboard \
-    biopython
+    biopython \
+    && pip install --no-cache-dir --no-deps "plip>=2.3.0"
 
 # 4. Copy linux_hpc_env directory into container
 COPY . /app
 
-# 5. Create runtime directories and symlink Linux Vina to /app/bin/vina
+# 5. Create runtime directories, ensure LF + executable .sh scripts, and symlink Vina
 RUN mkdir -p /app/bin /app/checkpoints/run_december_1st_week /app/logs/run_december_1st_week /app/data/temp \
+    && sed -i 's/\r$//' /app/*.sh \
+    && chmod +x /app/*.sh \
     && ln -sf /usr/local/bin/vina /app/bin/vina
 
 # 6. Default Entrypoint: Launch GPU-accelerated training

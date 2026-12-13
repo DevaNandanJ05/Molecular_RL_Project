@@ -41,14 +41,19 @@ def run_smoke_test():
     assert os.path.isfile(ref_json), f"Missing reference: {ref_json}"
     print(f"[3/6] Data files verified: {os.path.basename(receptor)}, {os.path.basename(ref_json)}")
 
-    # 4. PLIP Wrapper
+    # 4. PLIP Wrapper + OpenBabel
     try:
         from plip.structure.preparation import PDBComplex  # noqa: F401
-        from models.plip_wrapper import PLIPAnalyzer
+        from models.plip_wrapper import PLIPAnalyzer, _pdbqt_to_pdb
         analyzer = PLIPAnalyzer(receptor_pdbqt=receptor, reference_json=ref_json)
-        print(f"[4/6] PLIP + PLIPAnalyzer initialized successfully ({len(analyzer.reference_fingerprint)} keys).")
+        test_rec_pdb = os.path.join(PROJECT_ROOT, "data", "temp", "_smoke_obabel_check.pdb")
+        ob_ok = _pdbqt_to_pdb(receptor, test_rec_pdb, analyzer.obabel_path)
+        if os.path.exists(test_rec_pdb):
+            os.remove(test_rec_pdb)
+        assert ob_ok, f"OpenBabel failed converting receptor via {analyzer.obabel_path}"
+        print(f"[4/6] PLIP + OpenBabel verified ({len(analyzer.reference_fingerprint)} keys).")
     except Exception as e:
-        print(f"[4/6] PLIPAnalyzer FAILED: {e}")
+        print(f"[4/6] PLIPAnalyzer/OpenBabel FAILED: {e}")
         sys.exit(1)
 
     # 5. SFT Model Loading
@@ -64,8 +69,15 @@ def run_smoke_test():
 
     # 6. Vina Executable Check
     import shutil
-    vina = shutil.which("vina") or os.path.join(PROJECT_ROOT, "bin", "vina") or os.path.join(PROJECT_ROOT, "bin", "vina.exe")
-    print(f"[6/6] Vina status: {vina} (Found: {os.path.exists(vina) if vina else False})")
+    vina = shutil.which("vina")
+    if not vina:
+        for cand in [os.path.join(PROJECT_ROOT, "bin", "vina"), os.path.join(PROJECT_ROOT, "bin", "vina.exe")]:
+            if os.path.isfile(cand):
+                vina = cand
+                break
+    vina_found = bool(vina and os.path.isfile(vina))
+    print(f"[6/6] Vina status: {vina} (Found: {vina_found})")
+    assert vina_found, "AutoDock Vina executable not found!"
 
     print("\n" + "=" * 70)
     print("  SMOKE TEST PASSED: Environment structure is sound and ready!")

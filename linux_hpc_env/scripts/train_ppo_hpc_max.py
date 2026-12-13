@@ -54,7 +54,7 @@ import glob
 import math
 import argparse
 import signal
-from collections import deque
+from collections import deque, OrderedDict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import multiprocessing
 
@@ -234,6 +234,40 @@ def get_hpc_max_config() -> dict:
     }
 
 
+def apply_ifars_reward(res: dict, ifars_enabled: bool, w_overlap: float, w_critical: float, w_asp114: float) -> dict:
+    """Compute final IF-ARS bonus and total_reward dynamically from current adaptive weights."""
+    out = dict(res)
+    if not out.get("valid", False):
+        return out
+
+    docking_score = out.get("docking_score")
+    qed_val = out.get("qed", 0.0)
+    penalty = out.get("penalty", 0.0)
+    ifars_scale = out.get("ifars_scale", 0.0)
+
+    ifars_bonus = 0.0
+    if ifars_enabled and ifars_scale > 0.0:
+        if out.get("plip_ok", False):
+            ifars_bonus = ifars_scale * (
+                (w_overlap * out.get("ifars_overlap", 0.0))
+                + (w_critical * out.get("critical_overlap", 0.0))
+                + (w_asp114 if out.get("has_asp114", False) else 0.0)
+            )
+        else:
+            ifars_bonus = ifars_scale * 0.5
+
+    if docking_score is not None and docking_score < 0:
+        total_reward = abs(docking_score) + (qed_val * 2.0) + ifars_bonus - penalty
+    elif docking_score is None:
+        total_reward = -3.0 + (qed_val * 1.0) - penalty
+    else:
+        total_reward = -2.0 + (qed_val * 1.5) - penalty
+
+    out["ifars_bonus"] = float(ifars_bonus)
+    out["total_reward"] = float(total_reward)
+    return out
+
+
 # ============================================================================
 # STANDALONE WORKER FUNCTION FOR PARALLEL 3D CONFORMATION & DOCKING
 # ============================================================================
@@ -241,7 +275,7 @@ def _score_single_molecule_worker(task: tuple) -> dict:
     """
     Executed across CPU worker processes in ProcessPoolExecutor.
     Receives: (smiles, receptor_path, vina_path, obabel_path, exhaustiveness, center, size, ifars_params)
-    Returns complete evaluation dictionary.
+    Returns complete evaluation dictionary (without phase-locked adaptive reward).
     """
     (smiles, receptor_path, vina_path, obabel_path,
      exhaustiveness, center, size, ifars_enabled, ref_json,
@@ -250,6 +284,7 @@ def _score_single_molecule_worker(task: tuple) -> dict:
     empty_res = {
         "smiles": smiles, "valid": False, "total_reward": -5.0,
         "docking_score": None, "qed": 0.0, "mw": 0.0, "rings": 0, "rot_bonds": 0,
+        "penalty": 0.0, "ifars_scale": 0.0, "plip_ok": False,
         "ifars_overlap": 0.0, "critical_overlap": 0.0, "has_asp114": False, "ifars_bonus": 0.0
     }
 
@@ -318,6 +353,7 @@ def _score_single_molecule_worker(task: tuple) -> dict:
         return {
             "smiles": smiles, "valid": True, "total_reward": reward,
             "docking_score": None, "qed": qed_val, "mw": mw_val, "rings": rings_val, "rot_bonds": rot_bonds_val,
+            "penalty": penalty, "ifars_scale": 0.0, "plip_ok": False,
             "ifars_overlap": 0.0, "critical_overlap": 0.0, "has_asp114": False, "ifars_bonus": 0.0
         }
 
@@ -333,6 +369,8 @@ def _score_single_molecule_worker(task: tuple) -> dict:
     config_file = os.path.join(temp_dir, "vina_config.txt")
 
     docking_score = None
+    ifars_scale = 0.0
+    plip_ok = False
     ifars_overlap = 0.0
     critical_overlap = 0.0
     has_asp114 = False
@@ -358,15 +396,22 @@ def _score_single_molecule_worker(task: tuple) -> dict:
             # OpenBabel conversion to PDBQT
             env = os.environ.copy()
             obabel_dir = os.path.dirname(obabel_path)
-            for cand in [os.path.join(obabel_dir, "data"), os.path.join(obabel_dir, "bin", "data")]:
+            for cand in [
+                os.path.join(obabel_dir, "data"),
+                os.path.join(obabel_dir, "bin", "data"),
+                os.path.join(os.path.dirname(obabel_dir), "share", "openbabel"),
+                os.path.join(obabel_dir, "share", "openbabel", "3.2.1"),
+            ]:
                 if os.path.exists(cand):
                     env["BABEL_DATADIR"] = cand
                     break
 
-            babel_cmd = [obabel_path, temp_sdf, "-O", temp_pdbqt, "-h"]
+            babel_cmd = [obabel_path, temp_sdf, "-O", temp_pdbqt, "-p", "7.4"]
             subprocess.run(babel_cmd, capture_output=True, text=True, env=env, timeout=25)
 
             if os.path.exists(temp_pdbqt) and os.path.getsize(temp_pdbqt) > 0:
+                if any(ch in receptor_path for ch in ("\n", "\r", "#")):
+                    raise ValueError(f"Unsafe character in receptor_path: {receptor_path!r}")
                 cx, cy, cz = center
                 sx, sy, sz = size
 
@@ -405,39 +450,36 @@ def _score_single_molecule_worker(task: tuple) -> dict:
                     ifars_scale = min(1.0, max(0.0, (-docking_score - abs(ifars_threshold)) / 4.0))
                     # FIX: use the per-worker singleton instantiated by _init_worker_plip()
                     # instead of constructing a new PLIPAnalyzer for every molecule.
-                    # Constructing per-molecule caused a race condition on the cached
-                    # receptor PDB file across the 16 worker processes.
                     plip = _worker_plip_analyzer
                     if plip is not None:
                         try:
                             plip_res = plip.score_docked_pose(docked_out)
+                            plip_ok = True
                             ifars_overlap = plip_res.get("overlap_score", 0.0)
                             critical_overlap = plip_res.get("critical_overlap", 0.0)
-                            matched = plip_res.get("matched_keys", [])
-                            has_asp114 = any("ASP114" in k for k in matched)
-                            # Apply ifars_scale: molecules near threshold get partial bonus,
-                            # very strong binders (-9.0+) get full bonus
+                            gen_fp_keys = plip_res.get("fingerprint", {}).keys()
+                            # Count any ASP114 interaction (SaltBridge_ASP114 or HBond_ASP114)
+                            has_asp114 = any("ASP114" in k for k in gen_fp_keys)
                             ifars_bonus = ifars_scale * (
                                 (w_overlap * ifars_overlap) +
                                 (w_critical * critical_overlap) +
                                 (w_asp114 if has_asp114 else 0.0)
                             )
                         except Exception as plip_e:
-                            # Log explicitly — the previous bare `except` silenced all
-                            # PLIP failures across the entire 10M-step run.
                             print(
                                 f"[PLIP ERROR pid={os.getpid()} smiles={smiles[:40]!r}] "
                                 f"{type(plip_e).__name__}: {plip_e}",
                                 flush=True
                             )
-                            # Give a small docking-only signal so the agent still
-                            # knows this molecule is worth exploring.
                             ifars_bonus = ifars_scale * 0.5
                     else:
-                        # Worker PLIP initialiser failed at startup; use docking signal only.
                         ifars_bonus = ifars_scale * 0.5
-    except Exception:
-        pass
+    except Exception as worker_e:
+        print(
+            f"[WORKER WARNING pid={os.getpid()} smiles={smiles[:40]!r}] "
+            f"{type(worker_e).__name__}: {worker_e}",
+            flush=True
+        )
     finally:
         # Guarantee zero disk leaks
         if os.path.exists(temp_dir):
@@ -446,21 +488,15 @@ def _score_single_molecule_worker(task: tuple) -> dict:
             except OSError:
                 pass
 
-    # Reward Calculation
-    if docking_score is not None and docking_score < 0:
-        total_reward = abs(docking_score) + (qed_val * 2.0) + ifars_bonus - penalty
-    elif docking_score is None:
-        total_reward = -3.0 + (qed_val * 1.0) - penalty
-    else:
-        total_reward = -2.0 + (qed_val * 1.5) - penalty
-
-    return {
-        "smiles": smiles, "valid": True, "total_reward": total_reward,
+    base_res = {
+        "smiles": smiles, "valid": True, "total_reward": 0.0,
         "docking_score": docking_score, "qed": qed_val, "mw": mw_val,
         "rings": rings_val, "rot_bonds": rot_bonds_val,
+        "penalty": penalty, "ifars_scale": ifars_scale, "plip_ok": plip_ok,
         "ifars_overlap": ifars_overlap, "critical_overlap": critical_overlap,
         "has_asp114": has_asp114, "ifars_bonus": ifars_bonus
     }
+    return apply_ifars_reward(base_res, ifars_enabled, w_overlap, w_critical, w_asp114)
 
 
 # ============================================================================
@@ -518,25 +554,29 @@ class MolGPTPPOModel(nn.Module):
         self.actor.eval()
         B = batch_size
 
-        # Initialize with BOS token
+        # Initialize with BOS token; build explicit attention_mask so <eos> is kept (=1)
+        # even when pad_token_id == eos_token_id, while trailing <pad> tokens are masked (=0).
         input_ids = torch.full((B, 1), self.bos_token_id, dtype=torch.long, device=self.device)
         finished = torch.zeros(B, dtype=torch.bool, device=self.device)
+        mask_cols = [torch.ones((B, 1), dtype=torch.long, device=self.device)]
 
         for _ in range(max_length - 1):
+            if finished.all():
+                break
+
             with autocast(device_type="cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
                 outputs = self.actor(input_ids=input_ids)
                 next_token_logits = outputs.logits[:, -1, :] / temperature
-
-            # Filter already finished sequences
-            if finished.all():
-                break
 
             # Top-K and Top-P filtering
             filtered_logits = self._top_k_top_p_filtering(next_token_logits, top_k=top_k, top_p=top_p)
             probs = F.softmax(filtered_logits, dim=-1)
             next_tokens = torch.multinomial(probs, num_samples=1)
 
-            # If finished, force PAD token
+            # Active mask is 1 for tokens up to and including <eos>, 0 for subsequent <pad>
+            mask_cols.append((~finished).long().unsqueeze(1))
+
+            # If already finished, force PAD token
             next_tokens = torch.where(finished.unsqueeze(1), torch.tensor(self.pad_token_id, device=self.device), next_tokens)
 
             # Update finished status if EOS is hit
@@ -545,9 +585,9 @@ class MolGPTPPOModel(nn.Module):
 
             input_ids = torch.cat([input_ids, next_tokens], dim=1)
 
-        attention_mask = (input_ids != self.pad_token_id).long()
+        attention_mask = torch.cat(mask_cols, dim=1)
 
-        # Decode tokens to SMILES
+        # Decode tokens to SMILES (take primary fragment before any salt/multi-fragment '.')
         decoded_smiles = []
         for seq in input_ids.cpu().numpy():
             tokens = [t for t in seq if t not in (self.pad_token_id, self.bos_token_id, self.eos_token_id)]
@@ -685,13 +725,35 @@ class ChemicalMemory:
                     bonus = bonus_val
 
             if reward > 3.0:
-                self.topk_molecules.append((reward, smiles, fp))
+                canon = Chem.MolToSmiles(mol, canonical=True)
+                existing_idx = next((i for i, item in enumerate(self.topk_molecules) if item[1] == canon), None)
+                if existing_idx is not None:
+                    if reward > self.topk_molecules[existing_idx][0]:
+                        self.topk_molecules[existing_idx] = (reward, canon, fp)
+                else:
+                    self.topk_molecules.append((reward, canon, fp))
                 self.topk_molecules.sort(key=lambda x: x[0], reverse=True)
                 self.topk_molecules = self.topk_molecules[:self.topk_size]
         except Exception:
             pass
 
         return bonus
+
+    def export_state(self) -> dict:
+        return {
+            "recent_fps": [fp.ToBitString() for fp in self.recent_fps],
+            "topk": [(float(r), s, fp.ToBitString()) for r, s, fp in self.topk_molecules],
+        }
+
+    def load_state(self, state: dict):
+        if not state:
+            return
+        self.recent_fps.clear()
+        for bs in state.get("recent_fps", []):
+            self.recent_fps.append(DataStructs.CreateFromBitString(bs))
+        self.topk_molecules = []
+        for r, s, bs in state.get("topk", []):
+            self.topk_molecules.append((float(r), s, DataStructs.CreateFromBitString(bs)))
 
 
 def datetime_now() -> str:
@@ -784,9 +846,9 @@ def train_hpc_max(args):
         else GradScaler(enabled=(device.type == "cuda"))
     )
 
-    # Replay buffer and Docking cache
+    # Replay buffer and True LRU Docking cache (keyed by canonical SMILES)
     chemical_memory = ChemicalMemory(recent_size=1500, topk_size=config["topk_buffer_size"])
-    docking_cache = {}  # SMILES -> score dict
+    docking_cache = OrderedDict()  # canonical SMILES -> score dict
 
     # Resume from checkpoint if specified or auto-detect latest for this seed
     start_iteration = 0
@@ -803,25 +865,44 @@ def train_hpc_max(args):
 
     if resume_path and os.path.isfile(resume_path):
         print(f"[{datetime_now()}] Resuming checkpoint from: {resume_path}")
-        chk = torch.load(resume_path, map_location=device)
+        chk = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(chk["model_state_dict"])
-        optimizer.load_state_dict(chk["optimizer_state_dict"])
+        if "optimizer_state_dict" in chk:
+            optimizer.load_state_dict(chk["optimizer_state_dict"])
         if "scaler_state_dict" in chk and device.type == "cuda":
             scaler.load_state_dict(chk["scaler_state_dict"])
         start_iteration = chk.get("iteration", 0)
         total_molecules_evaluated = chk.get("total_molecules", 0)
         best_affinity = chk.get("best_affinity", 0.0)
         best_reward = chk.get("best_reward", -float("inf"))
-        print(f"[{datetime_now()}] Checkpoint restored successfully. Resuming at iteration {start_iteration}.")
+        if "docking_cache" in chk and isinstance(chk["docking_cache"], list):
+            docking_cache = OrderedDict(chk["docking_cache"])
+        if "chemical_memory" in chk:
+            chemical_memory.load_state(chk["chemical_memory"])
+        if "rng_state" in chk:
+            try:
+                random.setstate(chk["rng_state"]["py"])
+                np.random.set_state(chk["rng_state"]["np"])
+                torch.set_rng_state(chk["rng_state"]["torch"].cpu())
+                if torch.cuda.is_available() and chk["rng_state"].get("cuda") is not None:
+                    torch.cuda.set_rng_state_all([t.cpu() for t in chk["rng_state"]["cuda"]])
+            except Exception as rng_e:
+                print(f"[{datetime_now()}] [RESUME WARNING] Could not restore RNG state: {rng_e}")
+        print(f"[{datetime_now()}] Checkpoint restored successfully. Resuming at iteration {start_iteration} (cache={len(docking_cache)}).")
 
-    # Graceful Interrupt Handler
+    # Graceful Interrupt Handler (SIGINT + SIGTERM)
     interrupted = False
     def signal_handler(sig, frame):
         nonlocal interrupted
-        print(f"\n[{datetime_now()}] [EMERGENCY] Ctrl+C received. Saving emergency checkpoint...")
+        if not interrupted:
+            print(f"\n[{datetime_now()}] [EMERGENCY] Signal {sig} received. Stopping cleanly after current step...", flush=True)
         interrupted = True
 
     signal.signal(signal.SIGINT, signal_handler)
+    try:
+        signal.signal(signal.SIGTERM, signal_handler)
+    except Exception:
+        pass
 
     rollout_size = config["rollout_batch_size"]
     total_iterations = config["total_timesteps"] // rollout_size
@@ -860,6 +941,7 @@ def train_hpc_max(args):
     print(f"[{datetime_now()}] Worker pool initialized: {config['docking_workers']} persistent CPU workers ready.")
 
     # Training Loop
+    iteration = start_iteration
     for iteration in range(start_iteration + 1, total_iterations + 1):
         if interrupted:
             break
@@ -867,7 +949,7 @@ def train_hpc_max(args):
         # ----------------------------------------------------------------
         # ADAPTIVE REWARD WEIGHT SCHEDULER
         # Update KL beta, IF-ARS ASP114 weight, and diversity penalty
-        # dynamically based on training progress (warm-up → ramp → full).
+        # dynamically based on training progress (warm-up -> ramp -> full).
         # ----------------------------------------------------------------
         adaptive = _get_adaptive_weights(iteration, total_iterations, config)
         active_kl_beta        = adaptive["prior_kl_beta"]
@@ -895,6 +977,7 @@ def train_hpc_max(args):
         eval_chunk = 64
         old_lp_chunks, old_val_chunks, prior_lp_chunks = [], [], []
         model.actor.eval()
+        model.critic.eval()
         with torch.no_grad():
             for c_start in range(0, rollout_size, eval_chunk):
                 c_end = min(c_start + eval_chunk, rollout_size)
@@ -917,18 +1000,33 @@ def train_hpc_max(args):
             torch.cuda.empty_cache()
 
         # ====================================================================
-        # PHASE 2: PARALLEL CPU SCORING & DOCKING PIPELINE (16 CORES)
+        # PHASE 2: PARALLEL CPU SCORING & DOCKING PIPELINE
         # ====================================================================
         dock_start = time.time()
-        scoring_tasks = []
+        scoring_tasks = {}  # lookup_smi -> (task, [batch_indices])
         cached_results = {}
 
         for idx, smi in enumerate(raw_smiles_list):
-            if smi in docking_cache:
-                cached_results[idx] = docking_cache[smi]
+            lookup_smi = smi
+            if smi:
+                m_tmp = Chem.MolFromSmiles(smi)
+                if m_tmp is not None:
+                    lookup_smi = Chem.MolToSmiles(m_tmp, canonical=True)
+
+            if lookup_smi in docking_cache:
+                docking_cache.move_to_end(lookup_smi)
+                cached_results[idx] = apply_ifars_reward(
+                    docking_cache[lookup_smi],
+                    config["ifars_enabled"],
+                    config["ifars_w_overlap"],
+                    config["ifars_w_critical"],
+                    active_ifars_asp114,
+                )
+            elif lookup_smi in scoring_tasks:
+                scoring_tasks[lookup_smi][1].append(idx)
             else:
                 task = (
-                    smi,
+                    lookup_smi,
                     config["receptor_path"],
                     config["vina_executable"],
                     config["obabel_path"],
@@ -942,28 +1040,49 @@ def train_hpc_max(args):
                     config["ifars_w_critical"],
                     active_ifars_asp114
                 )
-                scoring_tasks.append((idx, task))
+                scoring_tasks[lookup_smi] = (task, [idx])
 
-        # Run uncached evaluations in parallel across the persistent worker pool.
-        # The executor is created once before the loop — workers stay alive across
-        # all iterations and their PLIPAnalyzer singletons are reused each time.
+        # Run uncached unique evaluations in parallel across the persistent worker pool.
         fresh_results = {}
         if scoring_tasks:
-            future_to_idx = {executor.submit(_score_single_molecule_worker, t[1]): t[0] for t in scoring_tasks}
-            for future in as_completed(future_to_idx):
-                orig_idx = future_to_idx[future]
+            future_to_info = {
+                executor.submit(_score_single_molecule_worker, task): (smi_key, idxs)
+                for smi_key, (task, idxs) in scoring_tasks.items()
+            }
+            for future in as_completed(future_to_info):
+                if interrupted:
+                    for pending_f in future_to_info:
+                        pending_f.cancel()
+                    break
+                smi_key, orig_idxs = future_to_info[future]
                 try:
                     res = future.result()
-                except Exception:
+                except Exception as fut_e:
+                    if not interrupted:
+                        print(f"[{datetime_now()}] [POOL WARNING] Future failed for {smi_key[:40]!r}: {fut_e}", flush=True)
                     res = {
-                        "smiles": raw_smiles_list[orig_idx], "valid": False, "total_reward": -5.0,
+                        "smiles": smi_key, "valid": False, "total_reward": -5.0,
                         "docking_score": None, "qed": 0.0, "mw": 0.0, "rings": 0, "rot_bonds": 0,
+                        "penalty": 0.0, "ifars_scale": 0.0, "plip_ok": False,
                         "ifars_overlap": 0.0, "critical_overlap": 0.0, "has_asp114": False, "ifars_bonus": 0.0
                     }
-                fresh_results[orig_idx] = res
-                # Store in LRU cache if valid
-                if res["valid"] and len(docking_cache) < config["docking_cache_size"]:
-                    docking_cache[res["smiles"]] = res
+                for orig_idx in orig_idxs:
+                    fresh_results[orig_idx] = res
+                # Store in true LRU cache if valid
+                if res["valid"] and not interrupted:
+                    cache_key = res["smiles"]
+                    if cache_key in docking_cache:
+                        docking_cache.move_to_end(cache_key)
+                    else:
+                        if len(docking_cache) >= config["docking_cache_size"]:
+                            docking_cache.popitem(last=False)
+                        docking_cache[cache_key] = res
+
+        # Abort cleanly BEFORE Phase 3/4/5 if interrupted mid-batch (prevents poisoned updates/checkpoints)
+        if interrupted:
+            print(f"[{datetime_now()}] [INTERRUPT] Aborting iteration {iteration} cleanly without logging/updating.", flush=True)
+            iteration = iteration - 1
+            break
 
         dock_time = time.time() - dock_start
 
@@ -1048,6 +1167,8 @@ def train_hpc_max(args):
         avg_reward = np.mean(raw_rewards)
         avg_aug_reward = np.mean(augmented_rewards)
         avg_kl = kl_div.mean().item()
+        if float(avg_reward) > best_reward:
+            best_reward = float(avg_reward)
 
         # ====================================================================
         # PHASE 4: PPO ACTOR-CRITIC MULTI-EPOCH MINI-BATCH UPDATES (GPU)
@@ -1111,7 +1232,9 @@ def train_hpc_max(args):
 
                 # Per-token Schulman KL divergence guardrail (early stop if policy drifts too quickly)
                 mb_seq_lens = mb_attention_mask[:, 1:].sum(dim=-1).float().clamp(min=1.0)
-                approx_kl = (((ratio - 1.0) - log_ratio) / mb_seq_lens).mean().item()
+                per_tok_log_ratio = log_ratio / mb_seq_lens
+                per_tok_ratio = torch.exp(per_tok_log_ratio)
+                approx_kl = ((per_tok_ratio - 1.0) - per_tok_log_ratio).mean().item()
                 if approx_kl > config["target_kl"]:
                     early_stopped = True
                     break
@@ -1188,6 +1311,14 @@ def train_hpc_max(args):
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scaler_state_dict": scaler.state_dict(),
+                "docking_cache": list(docking_cache.items()),
+                "chemical_memory": chemical_memory.export_state(),
+                "rng_state": {
+                    "py": random.getstate(),
+                    "np": np.random.get_state(),
+                    "torch": torch.get_rng_state(),
+                    "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                },
                 "config": config
             }
             torch.save(save_payload, chk_path)
@@ -1208,11 +1339,13 @@ def train_hpc_max(args):
                 torch.save(save_payload, best_path)
                 print(f"[{datetime_now()}] [HIGH AFFINITY] New best binding model saved -> {best_path}")
 
-        # Garbage collection & worker pool recycling every iteration
-        # Completely reaps worker processes to guarantee 0 OpenBabel/PLIP memory accumulation
+        # Garbage collection & periodic worker pool recycling:
+        # Python 3.11+ recycles automatically via max_tasks_per_child=50;
+        # on Python 3.10 (Linux Docker), recycle every 10 iterations to avoid respawn overhead.
         gc.collect()
-        executor.shutdown(wait=True)
-        executor = ProcessPoolExecutor(**executor_kwargs)
+        if sys.version_info < (3, 11) and iteration % 10 == 0:
+            executor.shutdown(wait=True)
+            executor = ProcessPoolExecutor(**executor_kwargs)
 
     # Final wrap-up
     # Shut down the persistent worker pool cleanly so all worker processes
@@ -1220,20 +1353,29 @@ def train_hpc_max(args):
     executor.shutdown(wait=True)
     csv_file.close()
     tb_writer.close()
-    final_path = os.path.join(config["checkpoint_dir"], "ppo_hpc_max_final.pt")
-    torch.save({
-        "iteration": iteration,
-        "total_molecules": total_molecules_evaluated,
-        "best_affinity": best_affinity,
-        "model_state_dict": model.state_dict(),
-        "config": config
-    }, final_path)
-    print(f"\n===============================================================================")
-    print(f"  HPC MAX TRAINING COMPLETE")
-    print(f"  Total Molecules Generated : {total_molecules_evaluated:,}")
-    print(f"  Best DRD2 Affinity        : {best_affinity:.2f} kcal/mol")
-    print(f"  Final Model Saved To      : {final_path}")
-    print(f"===============================================================================\n")
+    if interrupted:
+        print(f"\n===============================================================================")
+        print(f"  HPC MAX TRAINING INTERRUPTED CLEANLY AT ITERATION {iteration}")
+        print(f"  Total Molecules Evaluated : {total_molecules_evaluated:,}")
+        print(f"  Best DRD2 Affinity        : {best_affinity:.2f} kcal/mol")
+        print(f"  Resume checkpoint folder  : {config['checkpoint_dir']}")
+        print(f"===============================================================================\n")
+    else:
+        final_path = os.path.join(config["checkpoint_dir"], "ppo_hpc_max_final.pt")
+        torch.save({
+            "iteration": iteration,
+            "total_molecules": total_molecules_evaluated,
+            "best_affinity": best_affinity,
+            "best_reward": best_reward,
+            "model_state_dict": model.state_dict(),
+            "config": config
+        }, final_path)
+        print(f"\n===============================================================================")
+        print(f"  HPC MAX TRAINING COMPLETE")
+        print(f"  Total Molecules Generated : {total_molecules_evaluated:,}")
+        print(f"  Best DRD2 Affinity        : {best_affinity:.2f} kcal/mol")
+        print(f"  Final Model Saved To      : {final_path}")
+        print(f"===============================================================================\n")
 
 
 # ============================================================================
