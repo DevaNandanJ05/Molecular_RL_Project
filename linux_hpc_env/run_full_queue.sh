@@ -1,8 +1,9 @@
 #!/bin/bash
 # ==============================================================================
-# Continuous HPC Queue Runner:
-#   Stage 1: 500,000-step Grand Run (Seed 42) -> checkpoints/grand_run_500k/seed_42
-#   Stage 2: 250,000-step 3-Seed Suite (Seeds 42, 123, 2024) -> checkpoints/seeds_250k/seed_<N>
+# Continuous HPC Publication Queue Runner:
+#   Stages 1-3: 3 x 150k IF-ARS Seeds (42, 123, 2024) -> seeds_150k/
+#   Stage 4:    1 x 150k --no-ifars Ablation (Seed 42) -> ablation_no_ifars_150k/
+#   Stage 5:    1 x 150k REINVENT Baseline (Seed 42)  -> baseline_reinvent_150k/
 #
 # Crash-safe:
 #   - Skips any stage that already has ppo_hpc_max_final.pt
@@ -12,18 +13,21 @@ set -e
 
 BATCH_SIZE=${BATCH_SIZE:-256}
 WORKERS=${WORKERS:-24}
-GRAND_STEPS=${GRAND_STEPS:-500000}
-SEED_STEPS=${SEED_STEPS:-250000}
+SEED_STEPS=${SEED_STEPS:-150000}
+ABLATION_STEPS=${ABLATION_STEPS:-150000}
+REINVENT_STEPS=${REINVENT_STEPS:-150000}
+EXHAUSTIVENESS=${EXHAUSTIVENESS:-}
 
 run_stage() {
     local RUN_NAME="$1"
     local TIMESTEPS="$2"
     local SEED="$3"
+    shift 3
     local FINAL_CKPT="/app/checkpoints/${RUN_NAME}/seed_${SEED}/ppo_hpc_max_final.pt"
 
     echo ""
     echo "=============================================================================="
-    echo "  [$(date '+%Y-%m-%d %H:%M:%S')] STAGE: ${RUN_NAME} | Seed: ${SEED} | Steps: ${TIMESTEPS}"
+    echo "  [$(date '+%Y-%m-%d %H:%M:%S')] STAGE: ${RUN_NAME} | Seed: ${SEED} | Steps: ${TIMESTEPS} | Args: $*"
     echo "=============================================================================="
 
     if [ -f "$FINAL_CKPT" ]; then
@@ -31,29 +35,41 @@ run_stage() {
         return 0
     fi
 
-    python -u /app/scripts/train_ppo_hpc_max.py \
-        --run-name "$RUN_NAME" \
-        --timesteps "$TIMESTEPS" \
-        --batch-size "$BATCH_SIZE" \
-        --workers "$WORKERS" \
+    local CMD=(
+        python -u /app/scripts/train_ppo_hpc_max.py
+        --run-name "$RUN_NAME"
+        --timesteps "$TIMESTEPS"
+        --batch-size "$BATCH_SIZE"
+        --workers "$WORKERS"
         --seed "$SEED"
+    )
+    if [ -n "$EXHAUSTIVENESS" ]; then
+        CMD+=(--exhaustiveness "$EXHAUSTIVENESS")
+    fi
+    if [ "$#" -gt 0 ]; then
+        CMD+=("$@")
+    fi
+
+    "${CMD[@]}"
 
     echo "  [$(date '+%Y-%m-%d %H:%M:%S')] COMPLETED: ${RUN_NAME} (seed_${SEED})"
 }
 
 echo "=============================================================================="
-echo "  STARTING CONTINUOUS MOLECULAR RL HPC QUEUE"
+echo "  STARTING CONTINUOUS MOLECULAR RL HPC PUBLICATION QUEUE"
 echo "  Batch Size: ${BATCH_SIZE} | CPU Workers: ${WORKERS}"
-echo "  Stage 1: grand_run_500k (500,000 steps, seed 42)"
-echo "  Stage 2: seeds_250k     (250,000 steps x 3 seeds: 42, 123, 2024)"
+echo "  Stages 1-3: seeds_150k             (${SEED_STEPS} steps x 3 seeds: 42, 123, 2024)"
+echo "  Stage 4:    ablation_no_ifars_150k (${ABLATION_STEPS} steps, seed 42, --no-ifars)"
+echo "  Stage 5:    baseline_reinvent_150k (${REINVENT_STEPS} steps, seed 42, --algo reinvent)"
 echo "=============================================================================="
 
-run_stage "grand_run_500k" "$GRAND_STEPS" 42
-run_stage "seeds_250k"     "$SEED_STEPS"  42
-run_stage "seeds_250k"     "$SEED_STEPS"  123
-run_stage "seeds_250k"     "$SEED_STEPS"  2024
+run_stage "seeds_150k"             "$SEED_STEPS"     42
+run_stage "seeds_150k"             "$SEED_STEPS"     123
+run_stage "seeds_150k"             "$SEED_STEPS"     2024
+run_stage "ablation_no_ifars_150k" "$ABLATION_STEPS" 42 --no-ifars
+run_stage "baseline_reinvent_150k" "$REINVENT_STEPS" 42 --algo reinvent
 
 echo ""
 echo "=============================================================================="
-echo "  ALL QUEUED RUNS COMPLETE! (500k Grand Run + 3x250k Seed Suite)"
+echo "  ALL QUEUED RUNS COMPLETE! (3x150k Seeds + 150k --no-ifars + 150k REINVENT)"
 echo "=============================================================================="

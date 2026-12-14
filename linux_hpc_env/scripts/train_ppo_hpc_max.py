@@ -550,22 +550,14 @@ class MolGPTPPOModel(nn.Module):
             param.requires_grad = True
 
     @torch.no_grad()
-    def generate_batch(self, batch_size: int, max_length: int = 35,
-                       temperature: float = 0.85, top_k: int = 40, top_p: float = 0.92) -> tuple:
-        """
-        Generates a batch of molecules directly on GPU using FP16 AMP.
-        Returns:
-            input_ids: [B, L] tensor of generated token IDs
-            attention_mask: [B, L] attention mask
-            generated_smiles: list of decoded SMILES strings
-        """
-        self.actor.eval()
+    def _generate_chunk(self, batch_size: int, max_length: int,
+                        temperature: float, top_k: int, top_p: float,
+                        use_cache: bool = True) -> tuple:
+        """Generates a single contiguous tensor batch of token IDs and active masks."""
         B = batch_size
-
-        # Initialize with BOS token; build explicit attention_mask so <eos> is kept (=1)
-        # even when pad_token_id == eos_token_id, while trailing <pad> tokens are masked (=0).
         input_ids = torch.full((B, 1), self.bos_token_id, dtype=torch.long, device=self.device)
         finished = torch.zeros(B, dtype=torch.bool, device=self.device)
+        pad_fill = torch.tensor(self.pad_token_id, dtype=torch.long, device=self.device)
         mask_cols = [torch.ones((B, 1), dtype=torch.long, device=self.device)]
 
         for _ in range(max_length - 1):
@@ -573,27 +565,63 @@ class MolGPTPPOModel(nn.Module):
                 break
 
             with autocast(device_type="cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
-                outputs = self.actor(input_ids=input_ids)
+                outputs = self.actor(input_ids=input_ids, use_cache=use_cache)
                 next_token_logits = outputs.logits[:, -1, :] / temperature
+                del outputs
 
-            # Top-K and Top-P filtering
             filtered_logits = self._top_k_top_p_filtering(next_token_logits, top_k=top_k, top_p=top_p)
             probs = F.softmax(filtered_logits, dim=-1)
             next_tokens = torch.multinomial(probs, num_samples=1)
 
-            # Active mask is 1 for tokens up to and including <eos>, 0 for subsequent <pad>
             mask_cols.append((~finished).long().unsqueeze(1))
+            next_tokens = torch.where(finished.unsqueeze(1), pad_fill, next_tokens)
 
-            # If already finished, force PAD token
-            next_tokens = torch.where(finished.unsqueeze(1), torch.tensor(self.pad_token_id, device=self.device), next_tokens)
-
-            # Update finished status if EOS is hit
             is_eos = (next_tokens.squeeze(1) == self.eos_token_id)
             finished = finished | is_eos
-
             input_ids = torch.cat([input_ids, next_tokens], dim=1)
 
         attention_mask = torch.cat(mask_cols, dim=1)
+        return input_ids, attention_mask
+
+    @torch.no_grad()
+    def generate_batch(self, batch_size: int, max_length: int = 35,
+                       temperature: float = 0.85, top_k: int = 40, top_p: float = 0.92,
+                       gen_chunk: int = None) -> tuple:
+        """
+        Generates a batch of molecules directly on GPU using FP16 AMP.
+        When gen_chunk < batch_size (used on <6 GB VRAM laptop GPUs), generates
+        in smaller micro-batches and right-pads to a shared length so PyTorch's
+        CUDA caching allocator never spikes past 4 GB.
+        """
+        self.actor.eval()
+
+        if gen_chunk is not None and 0 < gen_chunk < batch_size:
+            id_chunks, mask_chunks = [], []
+            for c_start in range(0, batch_size, gen_chunk):
+                sub_b = min(gen_chunk, batch_size - c_start)
+                c_ids, c_mask = self._generate_chunk(
+                    sub_b, max_length, temperature, top_k, top_p, use_cache=False
+                )
+                id_chunks.append(c_ids)
+                mask_chunks.append(c_mask)
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+            max_len = max(c.shape[1] for c in id_chunks)
+            padded_ids = [
+                F.pad(c, (0, max_len - c.shape[1]), value=self.pad_token_id) if c.shape[1] < max_len else c
+                for c in id_chunks
+            ]
+            padded_masks = [
+                F.pad(m, (0, max_len - m.shape[1]), value=0) if m.shape[1] < max_len else m
+                for m in mask_chunks
+            ]
+            input_ids = torch.cat(padded_ids, dim=0)
+            attention_mask = torch.cat(padded_masks, dim=0)
+        else:
+            input_ids, attention_mask = self._generate_chunk(
+                batch_size, max_length, temperature, top_k, top_p, use_cache=True
+            )
 
         # Decode tokens to SMILES (take primary fragment before any salt/multi-fragment '.')
         decoded_smiles = []
@@ -853,6 +881,11 @@ def train_hpc_max(args):
     if args.workers: config["docking_workers"] = args.workers
     if args.exhaustiveness: config["vina_exhaustiveness"] = args.exhaustiveness
     if args.sft_path: config["sft_model_path"] = args.sft_path
+    algo = getattr(args, "algo", "ppo")
+    config["algo"] = algo
+    config["reinvent_sigma"] = getattr(args, "reinvent_sigma", 4.0)
+    if getattr(args, "no_ifars", False) or algo == "reinvent":
+        config["ifars_enabled"] = False
 
     # Set random seeds for scientific reproducibility
     seed = getattr(args, "seed", 42)
@@ -965,6 +998,7 @@ def train_hpc_max(args):
     total_iterations = config["total_timesteps"] // rollout_size
     print(f"\n[{datetime_now()}] Launching HPC Max Training: {total_iterations} iterations ({config['total_timesteps']} candidate molecules)")
     print(f"  Rollout Batch Size: {rollout_size} | PPO Mini-batch: {config['mini_batch_size']} | Epochs: {config['ppo_epochs']}")
+    print(f"  Algorithm: {config['algo'].upper()} | IF-ARS Enabled: {config['ifars_enabled']} | Exhaustiveness: {config['vina_exhaustiveness']}")
     print(f"  Parallel CPU Workers: {config['docking_workers']} | Docking Cache Size: {len(docking_cache)}")
     print(f"  KL Regularization beta: {config['prior_kl_beta']} (Tethered to {config['sft_model_path']})\n")
 
@@ -1021,12 +1055,14 @@ def train_hpc_max(args):
         # PHASE 1: BATCH GENERATION ON GPU
         # ====================================================================
         gen_start = time.time()
+        gen_chunk = 16 if (device.type == "cuda" and vram_total < 6.0) else None
         input_ids, attention_mask, raw_smiles_list = model.generate_batch(
             batch_size=rollout_size,
             max_length=config["max_length"],
             temperature=config["temperature"],
             top_k=config["top_k"],
-            top_p=config["top_p"]
+            top_p=config["top_p"],
+            gen_chunk=gen_chunk,
         )
         gen_time = time.time() - gen_start
 
@@ -1246,12 +1282,14 @@ def train_hpc_max(args):
             best_reward = float(avg_reward)
 
         # ====================================================================
-        # PHASE 4: PPO ACTOR-CRITIC MULTI-EPOCH MINI-BATCH UPDATES (GPU)
+        # PHASE 4: POLICY UPDATE (PPO ACTOR-CRITIC OR REINVENT DAP BASELINE)
         # ====================================================================
         train_start = time.time()
+        algo = config.get("algo", "ppo")
         rewards_tensor = torch.tensor(augmented_rewards, dtype=torch.float32, device=device)
+        raw_rewards_tensor = torch.tensor(raw_rewards, dtype=torch.float32, device=device)
 
-        # Advantage Estimation: A = R - V(s)
+        # Advantage Estimation: A = R - V(s) (used by PPO)
         with torch.no_grad():
             advantages = rewards_tensor - old_values
             adv_raw_std = advantages.std().item()
@@ -1259,7 +1297,6 @@ def train_hpc_max(args):
             adv_std = advantages.std().clamp(min=1e-8)
             normalized_advantages = (advantages - adv_mean) / adv_std
 
-        # Run PPO Mini-batch Epochs
         # Keep actor in eval() so GPT-2 dropout stays OFF (matching rollout & frozen prior),
         # while gradients still flow through actor parameters normally.
         model.actor.eval()
@@ -1268,12 +1305,14 @@ def train_hpc_max(args):
         total_policy_loss = 0.0
         total_value_loss = 0.0
         update_count = 0
-        early_stopped = (adv_raw_std < 1e-4)
+        early_stopped = (adv_raw_std < 1e-4) if algo == "ppo" else False
 
         mini_size = config["mini_batch_size"]
         num_minibatches = math.ceil(rollout_size / mini_size)
+        num_epochs = 1 if algo == "reinvent" else config["ppo_epochs"]
+        reinvent_sigma = float(config.get("reinvent_sigma", 4.0))
 
-        for epoch in range(config["ppo_epochs"]):
+        for epoch in range(num_epochs):
             if early_stopped:
                 break
 
@@ -1285,34 +1324,48 @@ def train_hpc_max(args):
                 mb_input_ids = input_ids[indices]
                 mb_attention_mask = attention_mask[indices]
                 mb_old_log_probs = old_seq_log_probs[indices]
+                mb_prior_log_probs = prior_seq_log_probs[indices]
                 mb_advantages = normalized_advantages[indices]
                 mb_returns = rewards_tensor[indices]
+                mb_raw_returns = raw_rewards_tensor[indices]
 
                 with autocast(device_type="cuda", enabled=(device.type == "cuda"), dtype=torch.float16):
                     new_log_probs, new_values, entropy = model.evaluate_sequences(mb_input_ids, mb_attention_mask)
 
-                    # PPO Clipped Surrogate Loss
-                    log_ratio = new_log_probs - mb_old_log_probs
-                    ratio = torch.exp(log_ratio)
+                if algo == "reinvent":
+                    # Standard REINVENT Augmented Likelihood (DAP) loss in FP32 to avoid FP16 square overflow:
+                    # log P_aug(x) = log P_prior(x) + sigma * R(x)
+                    # L = mean((log P_aug(x) - log P_agent(x))^2)
+                    mb_aug_ll = mb_prior_log_probs + (reinvent_sigma * mb_raw_returns)
+                    loss = F.mse_loss(new_log_probs.float(), mb_aug_ll.float())
+                    policy_loss_val = loss.item()
+                    value_loss_val = 0.0
+                else:
+                    with autocast(device_type="cuda", enabled=(device.type == "cuda"), dtype=torch.float16):
+                        # PPO Clipped Surrogate Loss
+                        log_ratio = new_log_probs - mb_old_log_probs
+                        ratio = torch.exp(log_ratio)
 
-                    surr1 = ratio * mb_advantages
-                    surr2 = torch.clamp(ratio, 1.0 - config["clip_range"], 1.0 + config["clip_range"]) * mb_advantages
-                    policy_loss = -torch.min(surr1, surr2).mean()
+                        surr1 = ratio * mb_advantages
+                        surr2 = torch.clamp(ratio, 1.0 - config["clip_range"], 1.0 + config["clip_range"]) * mb_advantages
+                        policy_loss = -torch.min(surr1, surr2).mean()
 
-                    # Critic Value Function Loss
-                    value_loss = 0.5 * F.mse_loss(new_values, mb_returns)
+                        # Critic Value Function Loss
+                        value_loss = 0.5 * F.mse_loss(new_values, mb_returns)
 
-                    # Total PPO Loss
-                    loss = policy_loss + (config["value_coef"] * value_loss) - (config["entropy_coef"] * entropy)
+                        # Total PPO Loss
+                        loss = policy_loss + (config["value_coef"] * value_loss) - (config["entropy_coef"] * entropy)
 
-                # Per-token Schulman KL divergence guardrail (early stop if policy drifts too quickly)
-                mb_seq_lens = mb_attention_mask[:, 1:].sum(dim=-1).float().clamp(min=1.0)
-                per_tok_log_ratio = log_ratio / mb_seq_lens
-                per_tok_ratio = torch.exp(per_tok_log_ratio)
-                approx_kl = ((per_tok_ratio - 1.0) - per_tok_log_ratio).mean().item()
-                if approx_kl > config["target_kl"]:
-                    early_stopped = True
-                    break
+                    # Per-token Schulman KL divergence guardrail (early stop if policy drifts too quickly)
+                    mb_seq_lens = mb_attention_mask[:, 1:].sum(dim=-1).float().clamp(min=1.0)
+                    per_tok_log_ratio = log_ratio / mb_seq_lens
+                    per_tok_ratio = torch.exp(per_tok_log_ratio)
+                    approx_kl = ((per_tok_ratio - 1.0) - per_tok_log_ratio).mean().item()
+                    if approx_kl > config["target_kl"]:
+                        early_stopped = True
+                        break
+                    policy_loss_val = policy_loss.item()
+                    value_loss_val = value_loss.item()
 
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
@@ -1321,11 +1374,13 @@ def train_hpc_max(args):
                 scaler.step(optimizer)
                 scaler.update()
 
-                total_policy_loss += policy_loss.item()
-                total_value_loss += value_loss.item()
+                total_policy_loss += policy_loss_val
+                total_value_loss += value_loss_val
                 update_count += 1
 
         train_time = time.time() - train_start
+        if device.type == "cuda" and vram_total < 6.0:
+            torch.cuda.empty_cache()
         iter_total_time = time.time() - iter_start_time
 
         # Telemetry & Memory Tracking
@@ -1481,6 +1536,12 @@ if __name__ == "__main__":
                         help="Custom subfolder name under checkpoints/ and logs/ (default: run_december_1st_week)")
     parser.add_argument("--exhaustiveness", type=int, default=None,
                         help="AutoDock Vina exhaustiveness (default: 8; use 4 for faster laptop runs)")
+    parser.add_argument("--no-ifars", action="store_true",
+                        help="Disable PLIP IF-ARS reward shaping (Vina + QED ablation baseline)")
+    parser.add_argument("--algo", type=str, choices=["ppo", "reinvent"], default="ppo",
+                        help="RL optimizer: ppo (default) or reinvent (Augmented Likelihood DAP baseline, disables IF-ARS)")
+    parser.add_argument("--reinvent-sigma", type=float, default=4.0,
+                        help="Reward multiplier sigma for REINVENT Augmented Likelihood (default: 4.0)")
 
     args = parser.parse_args()
     train_hpc_max(args)

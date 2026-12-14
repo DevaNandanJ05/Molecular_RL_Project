@@ -881,6 +881,11 @@ def train_hpc_max(args):
     if args.workers: config["docking_workers"] = args.workers
     if args.exhaustiveness: config["vina_exhaustiveness"] = args.exhaustiveness
     if args.sft_path: config["sft_model_path"] = args.sft_path
+    algo = getattr(args, "algo", "ppo")
+    config["algo"] = algo
+    config["reinvent_sigma"] = getattr(args, "reinvent_sigma", 4.0)
+    if getattr(args, "no_ifars", False) or algo == "reinvent":
+        config["ifars_enabled"] = False
 
     # Set random seeds for scientific reproducibility
     seed = getattr(args, "seed", 42)
@@ -993,6 +998,7 @@ def train_hpc_max(args):
     total_iterations = config["total_timesteps"] // rollout_size
     print(f"\n[{datetime_now()}] Launching HPC Max Training: {total_iterations} iterations ({config['total_timesteps']} candidate molecules)")
     print(f"  Rollout Batch Size: {rollout_size} | PPO Mini-batch: {config['mini_batch_size']} | Epochs: {config['ppo_epochs']}")
+    print(f"  Algorithm: {config['algo'].upper()} | IF-ARS Enabled: {config['ifars_enabled']} | Exhaustiveness: {config['vina_exhaustiveness']}")
     print(f"  Parallel CPU Workers: {config['docking_workers']} | Docking Cache Size: {len(docking_cache)}")
     print(f"  KL Regularization beta: {config['prior_kl_beta']} (Tethered to {config['sft_model_path']})\n")
 
@@ -1276,12 +1282,14 @@ def train_hpc_max(args):
             best_reward = float(avg_reward)
 
         # ====================================================================
-        # PHASE 4: PPO ACTOR-CRITIC MULTI-EPOCH MINI-BATCH UPDATES (GPU)
+        # PHASE 4: POLICY UPDATE (PPO ACTOR-CRITIC OR REINVENT DAP BASELINE)
         # ====================================================================
         train_start = time.time()
+        algo = config.get("algo", "ppo")
         rewards_tensor = torch.tensor(augmented_rewards, dtype=torch.float32, device=device)
+        raw_rewards_tensor = torch.tensor(raw_rewards, dtype=torch.float32, device=device)
 
-        # Advantage Estimation: A = R - V(s)
+        # Advantage Estimation: A = R - V(s) (used by PPO)
         with torch.no_grad():
             advantages = rewards_tensor - old_values
             adv_raw_std = advantages.std().item()
@@ -1289,7 +1297,6 @@ def train_hpc_max(args):
             adv_std = advantages.std().clamp(min=1e-8)
             normalized_advantages = (advantages - adv_mean) / adv_std
 
-        # Run PPO Mini-batch Epochs
         # Keep actor in eval() so GPT-2 dropout stays OFF (matching rollout & frozen prior),
         # while gradients still flow through actor parameters normally.
         model.actor.eval()
@@ -1298,12 +1305,14 @@ def train_hpc_max(args):
         total_policy_loss = 0.0
         total_value_loss = 0.0
         update_count = 0
-        early_stopped = (adv_raw_std < 1e-4)
+        early_stopped = (adv_raw_std < 1e-4) if algo == "ppo" else False
 
         mini_size = config["mini_batch_size"]
         num_minibatches = math.ceil(rollout_size / mini_size)
+        num_epochs = 1 if algo == "reinvent" else config["ppo_epochs"]
+        reinvent_sigma = float(config.get("reinvent_sigma", 4.0))
 
-        for epoch in range(config["ppo_epochs"]):
+        for epoch in range(num_epochs):
             if early_stopped:
                 break
 
@@ -1315,34 +1324,48 @@ def train_hpc_max(args):
                 mb_input_ids = input_ids[indices]
                 mb_attention_mask = attention_mask[indices]
                 mb_old_log_probs = old_seq_log_probs[indices]
+                mb_prior_log_probs = prior_seq_log_probs[indices]
                 mb_advantages = normalized_advantages[indices]
                 mb_returns = rewards_tensor[indices]
+                mb_raw_returns = raw_rewards_tensor[indices]
 
                 with autocast(device_type="cuda", enabled=(device.type == "cuda"), dtype=torch.float16):
                     new_log_probs, new_values, entropy = model.evaluate_sequences(mb_input_ids, mb_attention_mask)
 
-                    # PPO Clipped Surrogate Loss
-                    log_ratio = new_log_probs - mb_old_log_probs
-                    ratio = torch.exp(log_ratio)
+                if algo == "reinvent":
+                    # Standard REINVENT Augmented Likelihood (DAP) loss in FP32 to avoid FP16 square overflow:
+                    # log P_aug(x) = log P_prior(x) + sigma * R(x)
+                    # L = mean((log P_aug(x) - log P_agent(x))^2)
+                    mb_aug_ll = mb_prior_log_probs + (reinvent_sigma * mb_raw_returns)
+                    loss = F.mse_loss(new_log_probs.float(), mb_aug_ll.float())
+                    policy_loss_val = loss.item()
+                    value_loss_val = 0.0
+                else:
+                    with autocast(device_type="cuda", enabled=(device.type == "cuda"), dtype=torch.float16):
+                        # PPO Clipped Surrogate Loss
+                        log_ratio = new_log_probs - mb_old_log_probs
+                        ratio = torch.exp(log_ratio)
 
-                    surr1 = ratio * mb_advantages
-                    surr2 = torch.clamp(ratio, 1.0 - config["clip_range"], 1.0 + config["clip_range"]) * mb_advantages
-                    policy_loss = -torch.min(surr1, surr2).mean()
+                        surr1 = ratio * mb_advantages
+                        surr2 = torch.clamp(ratio, 1.0 - config["clip_range"], 1.0 + config["clip_range"]) * mb_advantages
+                        policy_loss = -torch.min(surr1, surr2).mean()
 
-                    # Critic Value Function Loss
-                    value_loss = 0.5 * F.mse_loss(new_values, mb_returns)
+                        # Critic Value Function Loss
+                        value_loss = 0.5 * F.mse_loss(new_values, mb_returns)
 
-                    # Total PPO Loss
-                    loss = policy_loss + (config["value_coef"] * value_loss) - (config["entropy_coef"] * entropy)
+                        # Total PPO Loss
+                        loss = policy_loss + (config["value_coef"] * value_loss) - (config["entropy_coef"] * entropy)
 
-                # Per-token Schulman KL divergence guardrail (early stop if policy drifts too quickly)
-                mb_seq_lens = mb_attention_mask[:, 1:].sum(dim=-1).float().clamp(min=1.0)
-                per_tok_log_ratio = log_ratio / mb_seq_lens
-                per_tok_ratio = torch.exp(per_tok_log_ratio)
-                approx_kl = ((per_tok_ratio - 1.0) - per_tok_log_ratio).mean().item()
-                if approx_kl > config["target_kl"]:
-                    early_stopped = True
-                    break
+                    # Per-token Schulman KL divergence guardrail (early stop if policy drifts too quickly)
+                    mb_seq_lens = mb_attention_mask[:, 1:].sum(dim=-1).float().clamp(min=1.0)
+                    per_tok_log_ratio = log_ratio / mb_seq_lens
+                    per_tok_ratio = torch.exp(per_tok_log_ratio)
+                    approx_kl = ((per_tok_ratio - 1.0) - per_tok_log_ratio).mean().item()
+                    if approx_kl > config["target_kl"]:
+                        early_stopped = True
+                        break
+                    policy_loss_val = policy_loss.item()
+                    value_loss_val = value_loss.item()
 
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
@@ -1351,8 +1374,8 @@ def train_hpc_max(args):
                 scaler.step(optimizer)
                 scaler.update()
 
-                total_policy_loss += policy_loss.item()
-                total_value_loss += value_loss.item()
+                total_policy_loss += policy_loss_val
+                total_value_loss += value_loss_val
                 update_count += 1
 
         train_time = time.time() - train_start
@@ -1513,6 +1536,12 @@ if __name__ == "__main__":
                         help="Custom subfolder name under checkpoints/ and logs/ (default: run_december_1st_week)")
     parser.add_argument("--exhaustiveness", type=int, default=None,
                         help="AutoDock Vina exhaustiveness (default: 8; use 4 for faster laptop runs)")
+    parser.add_argument("--no-ifars", action="store_true",
+                        help="Disable PLIP IF-ARS reward shaping (Vina + QED ablation baseline)")
+    parser.add_argument("--algo", type=str, choices=["ppo", "reinvent"], default="ppo",
+                        help="RL optimizer: ppo (default) or reinvent (Augmented Likelihood DAP baseline, disables IF-ARS)")
+    parser.add_argument("--reinvent-sigma", type=float, default=4.0,
+                        help="Reward multiplier sigma for REINVENT Augmented Likelihood (default: 4.0)")
 
     args = parser.parse_args()
     train_hpc_max(args)

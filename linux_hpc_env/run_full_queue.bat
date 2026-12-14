@@ -9,15 +9,17 @@ if not "%~2"=="" set WORKERS=%~2
 cd /d "%~dp0"
 
 echo ==============================================================================
-echo   CONTINUOUS HPC QUEUE LAUNCHER (500k Grand Run + 3 x 250k Seeds)
+echo   CONTINUOUS HPC QUEUE LAUNCHER (3x150k Seeds + 150k --no-ifars + 150k REINVENT)
 echo   Batch Size: %BATCH_SIZE% ^| CPU Workers: %WORKERS%
 echo ==============================================================================
 
 REM Ensure distinct host output folders exist before mounting
-if not exist "checkpoints\grand_run_500k" mkdir "checkpoints\grand_run_500k"
-if not exist "checkpoints\seeds_250k" mkdir "checkpoints\seeds_250k"
-if not exist "logs\grand_run_500k" mkdir "logs\grand_run_500k"
-if not exist "logs\seeds_250k" mkdir "logs\seeds_250k"
+if not exist "checkpoints\seeds_150k" mkdir "checkpoints\seeds_150k"
+if not exist "checkpoints\ablation_no_ifars_150k" mkdir "checkpoints\ablation_no_ifars_150k"
+if not exist "checkpoints\baseline_reinvent_150k" mkdir "checkpoints\baseline_reinvent_150k"
+if not exist "logs\seeds_150k" mkdir "logs\seeds_150k"
+if not exist "logs\ablation_no_ifars_150k" mkdir "logs\ablation_no_ifars_150k"
+if not exist "logs\baseline_reinvent_150k" mkdir "logs\baseline_reinvent_150k"
 
 REM Build base GPU image and queue image (Docker layer cache keeps this fast
 REM while ensuring COPY . /app picks up any latest code/reference updates)
@@ -39,10 +41,12 @@ echo Launching continuous queue container...
 docker run --gpus all --rm ^
     -e BATCH_SIZE=%BATCH_SIZE% ^
     -e WORKERS=%WORKERS% ^
-    -v "%cd%\checkpoints\grand_run_500k:/app/checkpoints/grand_run_500k" ^
-    -v "%cd%\checkpoints\seeds_250k:/app/checkpoints/seeds_250k" ^
-    -v "%cd%\logs\grand_run_500k:/app/logs/grand_run_500k" ^
-    -v "%cd%\logs\seeds_250k:/app/logs/seeds_250k" ^
+    -v "%cd%\checkpoints\seeds_150k:/app/checkpoints/seeds_150k" ^
+    -v "%cd%\checkpoints\ablation_no_ifars_150k:/app/checkpoints/ablation_no_ifars_150k" ^
+    -v "%cd%\checkpoints\baseline_reinvent_150k:/app/checkpoints/baseline_reinvent_150k" ^
+    -v "%cd%\logs\seeds_150k:/app/logs/seeds_150k" ^
+    -v "%cd%\logs\ablation_no_ifars_150k:/app/logs/ablation_no_ifars_150k" ^
+    -v "%cd%\logs\baseline_reinvent_150k:/app/logs/baseline_reinvent_150k" ^
     mol-rl:queue
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Continuous queue container exited with error code %ERRORLEVEL%!
@@ -52,7 +56,8 @@ if %ERRORLEVEL% NEQ 0 (
 echo ==============================================================================
 echo   CONTINUOUS QUEUE FINISHED!
 echo   Outputs in:
-echo     checkpoints\grand_run_500k\seed_42\  and  logs\grand_run_500k\seed_42\
-echo     checkpoints\seeds_250k\seed_42,123,2024\ and logs\seeds_250k\seed_42,123,2024\
+echo     checkpoints\seeds_150k\seed_42,123,2024\       and logs\seeds_150k\
+echo     checkpoints\ablation_no_ifars_150k\seed_42\    and logs\ablation_no_ifars_150k\
+echo     checkpoints\baseline_reinvent_150k\seed_42\    and logs\baseline_reinvent_150k\
 echo ==============================================================================
 pause

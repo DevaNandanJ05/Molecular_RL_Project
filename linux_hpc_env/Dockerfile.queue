@@ -6,12 +6,19 @@ FROM mol-rl:gpu
 
 ENV BATCH_SIZE=256
 ENV WORKERS=24
+ENV SEED_STEPS=150000
+ENV ABLATION_STEPS=150000
+ENV REINVENT_STEPS=150000
 
 COPY run_full_queue.sh /app/run_full_queue.sh
 
 RUN sed -i 's/\r$//' /app/*.sh && \
     chmod +x /app/*.sh && \
-    mkdir -p /app/checkpoints/grand_run_500k /app/checkpoints/seeds_250k \
-             /app/logs/grand_run_500k /app/logs/seeds_250k
+    mkdir -p /app/checkpoints/seeds_150k \
+             /app/checkpoints/ablation_no_ifars_150k \
+             /app/checkpoints/baseline_reinvent_150k \
+             /app/logs/seeds_150k \
+             /app/logs/ablation_no_ifars_150k \
+             /app/logs/baseline_reinvent_150k
 
 ENTRYPOINT ["/bin/bash", "/app/run_full_queue.sh"]
