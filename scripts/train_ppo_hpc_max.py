@@ -550,22 +550,14 @@ class MolGPTPPOModel(nn.Module):
             param.requires_grad = True
 
     @torch.no_grad()
-    def generate_batch(self, batch_size: int, max_length: int = 35,
-                       temperature: float = 0.85, top_k: int = 40, top_p: float = 0.92) -> tuple:
-        """
-        Generates a batch of molecules directly on GPU using FP16 AMP.
-        Returns:
-            input_ids: [B, L] tensor of generated token IDs
-            attention_mask: [B, L] attention mask
-            generated_smiles: list of decoded SMILES strings
-        """
-        self.actor.eval()
+    def _generate_chunk(self, batch_size: int, max_length: int,
+                        temperature: float, top_k: int, top_p: float,
+                        use_cache: bool = True) -> tuple:
+        """Generates a single contiguous tensor batch of token IDs and active masks."""
         B = batch_size
-
-        # Initialize with BOS token; build explicit attention_mask so <eos> is kept (=1)
-        # even when pad_token_id == eos_token_id, while trailing <pad> tokens are masked (=0).
         input_ids = torch.full((B, 1), self.bos_token_id, dtype=torch.long, device=self.device)
         finished = torch.zeros(B, dtype=torch.bool, device=self.device)
+        pad_fill = torch.tensor(self.pad_token_id, dtype=torch.long, device=self.device)
         mask_cols = [torch.ones((B, 1), dtype=torch.long, device=self.device)]
 
         for _ in range(max_length - 1):
@@ -573,27 +565,63 @@ class MolGPTPPOModel(nn.Module):
                 break
 
             with autocast(device_type="cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
-                outputs = self.actor(input_ids=input_ids)
+                outputs = self.actor(input_ids=input_ids, use_cache=use_cache)
                 next_token_logits = outputs.logits[:, -1, :] / temperature
+                del outputs
 
-            # Top-K and Top-P filtering
             filtered_logits = self._top_k_top_p_filtering(next_token_logits, top_k=top_k, top_p=top_p)
             probs = F.softmax(filtered_logits, dim=-1)
             next_tokens = torch.multinomial(probs, num_samples=1)
 
-            # Active mask is 1 for tokens up to and including <eos>, 0 for subsequent <pad>
             mask_cols.append((~finished).long().unsqueeze(1))
+            next_tokens = torch.where(finished.unsqueeze(1), pad_fill, next_tokens)
 
-            # If already finished, force PAD token
-            next_tokens = torch.where(finished.unsqueeze(1), torch.tensor(self.pad_token_id, device=self.device), next_tokens)
-
-            # Update finished status if EOS is hit
             is_eos = (next_tokens.squeeze(1) == self.eos_token_id)
             finished = finished | is_eos
-
             input_ids = torch.cat([input_ids, next_tokens], dim=1)
 
         attention_mask = torch.cat(mask_cols, dim=1)
+        return input_ids, attention_mask
+
+    @torch.no_grad()
+    def generate_batch(self, batch_size: int, max_length: int = 35,
+                       temperature: float = 0.85, top_k: int = 40, top_p: float = 0.92,
+                       gen_chunk: int = None) -> tuple:
+        """
+        Generates a batch of molecules directly on GPU using FP16 AMP.
+        When gen_chunk < batch_size (used on <6 GB VRAM laptop GPUs), generates
+        in smaller micro-batches and right-pads to a shared length so PyTorch's
+        CUDA caching allocator never spikes past 4 GB.
+        """
+        self.actor.eval()
+
+        if gen_chunk is not None and 0 < gen_chunk < batch_size:
+            id_chunks, mask_chunks = [], []
+            for c_start in range(0, batch_size, gen_chunk):
+                sub_b = min(gen_chunk, batch_size - c_start)
+                c_ids, c_mask = self._generate_chunk(
+                    sub_b, max_length, temperature, top_k, top_p, use_cache=False
+                )
+                id_chunks.append(c_ids)
+                mask_chunks.append(c_mask)
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+            max_len = max(c.shape[1] for c in id_chunks)
+            padded_ids = [
+                F.pad(c, (0, max_len - c.shape[1]), value=self.pad_token_id) if c.shape[1] < max_len else c
+                for c in id_chunks
+            ]
+            padded_masks = [
+                F.pad(m, (0, max_len - m.shape[1]), value=0) if m.shape[1] < max_len else m
+                for m in mask_chunks
+            ]
+            input_ids = torch.cat(padded_ids, dim=0)
+            attention_mask = torch.cat(padded_masks, dim=0)
+        else:
+            input_ids, attention_mask = self._generate_chunk(
+                batch_size, max_length, temperature, top_k, top_p, use_cache=True
+            )
 
         # Decode tokens to SMILES (take primary fragment before any salt/multi-fragment '.')
         decoded_smiles = []
@@ -1021,12 +1049,14 @@ def train_hpc_max(args):
         # PHASE 1: BATCH GENERATION ON GPU
         # ====================================================================
         gen_start = time.time()
+        gen_chunk = 16 if (device.type == "cuda" and vram_total < 6.0) else None
         input_ids, attention_mask, raw_smiles_list = model.generate_batch(
             batch_size=rollout_size,
             max_length=config["max_length"],
             temperature=config["temperature"],
             top_k=config["top_k"],
-            top_p=config["top_p"]
+            top_p=config["top_p"],
+            gen_chunk=gen_chunk,
         )
         gen_time = time.time() - gen_start
 
@@ -1326,6 +1356,8 @@ def train_hpc_max(args):
                 update_count += 1
 
         train_time = time.time() - train_start
+        if device.type == "cuda" and vram_total < 6.0:
+            torch.cuda.empty_cache()
         iter_total_time = time.time() - iter_start_time
 
         # Telemetry & Memory Tracking
