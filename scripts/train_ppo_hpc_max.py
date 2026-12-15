@@ -437,7 +437,7 @@ def _score_single_molecule_worker(task: tuple) -> dict:
                     f.write("cpu = 1\n")
 
                 vina_cmd = [vina_path, f"--config={config_file}"]
-                v_res = subprocess.run(vina_cmd, capture_output=True, text=True, timeout=60)
+                v_res = subprocess.run(vina_cmd, capture_output=True, text=True, timeout=90)
 
                 # Parse Mode 1 affinity (e.g., "   1      -8.4      0.000      0.000")
                 for line in v_res.stdout.splitlines():
