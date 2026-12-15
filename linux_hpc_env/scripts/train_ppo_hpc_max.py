@@ -235,7 +235,7 @@ def get_hpc_max_config() -> dict:
 
         # Checkpointing & Telemetry
         "total_timesteps": 500_000,      # ~1,953 rollout iterations — near-convergence for SFT-initialized REINVENT (REINVENT 2.0: 500K-1M recommended)
-        "checkpoint_freq": 1,            # Save checkpoint every iteration (OOM/crash-safe resume)
+        "checkpoint_freq": 10,           # Save periodic checkpoint every 10 iterations (cuts SSD I/O by 90%; still saves on final/interrupt)
         "keep_last_checkpoints": 3,      # Keep latest 3 checkpoints (prevents disk bloat)
         "checkpoint_dir": os.path.join(PROJECT_ROOT, "checkpoints", "run_december_1st_week"),
         "log_dir": os.path.join(PROJECT_ROOT, "logs", "run_december_1st_week"),
@@ -437,7 +437,7 @@ def _score_single_molecule_worker(task: tuple) -> dict:
                     f.write("cpu = 1\n")
 
                 vina_cmd = [vina_path, f"--config={config_file}"]
-                v_res = subprocess.run(vina_cmd, capture_output=True, text=True, timeout=90)
+                v_res = subprocess.run(vina_cmd, capture_output=True, text=True, timeout=60)
 
                 # Parse Mode 1 affinity (e.g., "   1      -8.4      0.000      0.000")
                 for line in v_res.stdout.splitlines():
@@ -1135,12 +1135,25 @@ def train_hpc_max(args):
                 )
                 scoring_tasks[lookup_smi] = (task, [idx])
 
-        # Run uncached unique evaluations in parallel across the persistent worker pool.
+        # Run uncached unique evaluations in parallel using Longest-Job-First (LPT)
+        # scheduling: dispatch highest-RotBonds / heaviest ligands first so workers do not
+        # sit idle at the tail of a batch waiting on a slow conformer.
         fresh_results = {}
         if scoring_tasks:
+            def _lpt_key(smi_key: str) -> tuple:
+                m_lpt = Chem.MolFromSmiles(smi_key)
+                if m_lpt is None:
+                    return (0, 0)
+                return (Descriptors.NumRotatableBonds(m_lpt), m_lpt.GetNumHeavyAtoms())
+
+            ordered_tasks = sorted(
+                scoring_tasks.items(),
+                key=lambda kv: _lpt_key(kv[0]),
+                reverse=True,
+            )
             future_to_info = {
                 executor.submit(_score_single_molecule_worker, task): (smi_key, idxs)
-                for smi_key, (task, idxs) in scoring_tasks.items()
+                for smi_key, (task, idxs) in ordered_tasks
             }
             for future in as_completed(future_to_info):
                 if interrupted:
